@@ -117,7 +117,8 @@ def prepare_snapshot(destination):
         target.chmod(0o644)
     identity(destination)
     git(destination, "add", "--all")
-    git(destination, "diff", "--cached", "--check")
+    # Preserve upstream fixtures byte for byte, including their original whitespace.
+    git(destination, "diff", "--cached", "--check", "--", ".", ":(exclude)tests/upstream/**")
 
 
 def workflow_runs(workflow, commit, event):
@@ -207,9 +208,9 @@ def dispatch_release(version, commit, attempts=60, delay=5):
     raise PublishError("等待 Release 工作流创建超时。")
 
 
-def validate_release_state(version, check_only=False):
+def validate_release_state(version):
     release = api_optional(f"repos/{REPO}/releases/tags/v{version}")
-    if not check_only and release is not None and not release.get("draft", False):
+    if release is not None and not release.get("draft", False):
         raise PublishError("版本已经发布；请递增版本号，不会覆盖旧版本。")
 
 
@@ -247,7 +248,7 @@ def publish(check_only=False):
         raise PublishError("远端仓库或默认分支不是预期的 crowveil 仓库 / main。")
     if git(ROOT, "ls-remote", "--get-url", URL).stdout.strip() != URL:
         raise PublishError("Git URL 被全局规则重写，已停止；脚本不会修改全局设置。")
-    validate_release_state(version, check_only)
+    validate_release_state(version)
     print(run([sys.executable, "tools/build.py", "--check"]).stdout, end="")
 
     with tempfile.TemporaryDirectory(prefix="bridge-publish-") as directory:
@@ -299,7 +300,7 @@ def publish(check_only=False):
                 raise PublishError("远端历史不符合本次发布的中断恢复条件。")
 
         existing_tag = api_optional(f"repos/{REPO}/git/ref/tags/v{version}")
-        if existing_tag is not None and not check_only:
+        if existing_tag is not None:
             from release import resolve_tag
             if changed or resolve_tag(existing_tag) != remote_head:
                 raise PublishError("已有标签不对应当前源码，不能继续；请递增版本号。")

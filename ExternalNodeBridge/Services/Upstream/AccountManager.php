@@ -20,22 +20,41 @@ final class AccountManager
 
     public static function run(string $id, string $action = 'check', bool $scheduled = false): array
     {
-        if (!in_array($action, ['probe', 'check', 'rotate', 'resume'], true)) {
+        if (!in_array($action, ['probe', 'check', 'sync', 'rotate', 'resume'], true)) {
             throw new BridgeException('ACTION_INVALID');
         }
+        return self::execute($id, $action, $scheduled);
+    }
+
+    /** A scheduler tick selects its action under the same lock used to execute it. */
+    private static function execute(string $id, ?string $action, bool $scheduled): array
+    {
         return AccountStore::locked($id, function () use ($id, $action, $scheduled) {
             $source = self::source($id);
             $s = AccountStore::read($id);
-            if (empty($s['config'])) {
-                throw new BridgeException('UPSTREAM_NOT_CONFIGURED');
-            }
             if ($scheduled && (empty($s['config']['enabled']) || !empty($s['paused']) || !$source['enabled'])) {
                 return AccountStore::summary($id, $s);
+            }
+            if ($action === 'sync') {
+                if (!$source['enabled'] || !$source['group_ids']) {
+                    throw new BridgeException('SOURCE_NOT_ACTIVE');
+                }
+                if (AccountStore::suspended($s)) {
+                    throw new BridgeException('UPSTREAM_ROTATION_PENDING');
+                }
+                if (empty($s['config'])) {
+                    return AccountStore::summary($id, $s);
+                }
+            }
+            if (empty($s['config'])) {
+                throw new BridgeException('UPSTREAM_NOT_CONFIGURED');
             }
             if ($scheduled && !empty($s['error']) && ($s['next_check_at'] ?? 0) > time()) {
                 return AccountStore::summary($id, $s);
             }
-            if ($scheduled && $action === 'rotate' && !self::rotationDue($source, $s)) {
+            if ($action === null) {
+                $action = self::rotationDue($source, $s) ? 'rotate' : 'check';
+            } elseif ($scheduled && $action === 'rotate' && !self::rotationDue($source, $s)) {
                 return AccountStore::summary($id, $s);
             }
             if ($scheduled && $action === 'check' && ($s['next_check_at'] ?? 0) > time()) {
@@ -48,7 +67,7 @@ final class AccountManager
                 $s['last_step'] = $step;
                 AccountStore::write($id, $s);
                 $log->record('UPSTREAM_REQUEST', ['source_id' => $id, 'state' => $step]);
-            });
+            }, $id);
             $log->record('UPSTREAM_START', ['source_id' => $id, 'state' => $action]);
             try {
                 if ($action === 'probe') {
@@ -63,15 +82,12 @@ final class AccountManager
                     } else {
                         $info = self::subscription($id, $s, $adapter);
                         $s['info'] = $info;
-                        if ($s['config']['sync_subscription']) {
-                            self::adopt($id, $source, $s, $info['subscribe_url']);
-                        }
+                        self::adopt($id, $source, $s, $info['subscribe_url']);
                     }
                     $s['checked_at'] = time();
                     $s['paused'] = false;
                     $s['failures'] = 0;
                     $s['next_check_at'] = time() + $s['config']['check_interval'];
-                    self::expiryNotice($id, $source, $s);
                     $s['error'] = null;
                     $s['http_status'] = null;
                 }
@@ -95,6 +111,8 @@ final class AccountManager
                 $log->record('UPSTREAM_FAILED', ['source_id' => $id, 'error' => $s['error']] + Diagnostics::errorSite($e), true);
                 Notifier::enqueue($id, 'failure:internal:'.gmdate('Y-m-d'), '订阅桥接：'.$source['name'].'\n账户操作异常，已暂停。请导出脱敏诊断检查。');
             }
+            $s['access_via'] = $adapter->usedHelper() ? 'cf_helper' : 'direct';
+            $s['access_at'] = time();
             AccountStore::write($id, $s);
             return AccountStore::summary($id, $s);
         });
@@ -179,13 +197,15 @@ final class AccountManager
         $r['phase'] = 'sync_pending';
         $s['info'] = $info;
         AccountStore::write($id, $s);
-        // Recovering a reset always adopts the current upstream URL, even in manual-sync mode.
         self::adopt($id, $source, $s, $info['subscribe_url'], true);
         $r['phase'] = 'complete';
         $s['rotation_at'] = time();
         $s['expiry_cursor'] = max((int) ($s['expiry_cursor'] ?? 0), (int) $r['started_at']);
+        if (!empty($s['group_granted_at'])) {
+            $s['group_granted_at'] = array_filter($s['group_granted_at'], fn ($at) => $at > $s['expiry_cursor']);
+        }
         $r = array_intersect_key($r, array_flip(['phase', 'id', 'started_at', 'credential_changed']));
-        Notifier::enqueue($id, 'rotation:'.$r['id'], '订阅桥接：'.$source['name'].'\n上游轮换完成，新地址已保存，节点正在刷新。'.($credentialChanged === true ? '\n检测到 UUID 已变更；旧连接的实际失效时间仍由上游决定。' : '\n尚未证实节点凭据变更，请实测旧节点是否失效。'));
+        Notifier::enqueue($id, 'rotation:'.$r['id'], '订阅桥接：'.$source['name'].'\n上游轮换完成，新订阅地址已保存。节点刷新后，共享此机场的用户可在客户端更新订阅。'.($credentialChanged === true ? '\n上游节点 UUID 已变更。' : '\n当前上游响应未能确认节点 UUID 已变更。'));
     }
 
     private static function adopt(string $id, array $source, array &$s, string $url, bool $invalidate = false): void
@@ -199,31 +219,12 @@ final class AccountManager
         $s['refresh_pending'] = $source['targets'];
         AccountStore::write($id, $s);
         Settings::replaceSourceUrl($id, $source['url'], $url);
-        // A same-URL reset also needs fresh credentials in every format.
-        $cache = new NodeCache(Settings::load(), new Diagnostics(Settings::load()));
+        // A same-URL reset also needs fresh cached credentials.
+        $config = Settings::load();
+        $cache = new NodeCache($config, new Diagnostics($config));
         $new = array_replace($source, ['url' => $url]);
-        foreach (Settings::TARGETS as $target) {
-            foreach ([$source, $new] as $item) {
-                $cache->locked($item, $target, fn () => $cache->write($item, $target, []));
-            }
-        }
-    }
-
-    private static function expiryNotice(string $id, array $source, array $s): void
-    {
-        $expires = $s['info']['expired_at'] ?? null;
-        if ($expires === null) {
-            return;
-        }
-        $days = (int) ceil(($expires - time()) / 86400);
-        $thresholds = array_unique([$s['config']['remind_days'], 3, 1, 0]);
-        sort($thresholds);
-        foreach ($thresholds as $threshold) {
-            if ($threshold > $s['config']['remind_days'] || $days > $threshold) {
-                continue;
-            }
-            Notifier::enqueue($id, 'expiry:'.$expires.':'.$threshold, '订阅桥接：'.$source['name'].($days <= 0 ? '\n上游套餐已到期。' : '\n上游套餐将在 '.$days.' 天内到期。').'\n到期时间：'.gmdate('Y-m-d H:i', $expires).' UTC');
-            break;
+        foreach ([$source, $new] as $item) {
+            $cache->locked($item, 'mihomo', fn () => $cache->write($item, 'mihomo', []));
         }
     }
 
@@ -236,15 +237,7 @@ final class AccountManager
             }
             $id = $source['id'];
             try {
-                $s = AccountStore::locked($id, fn () => AccountStore::reconcileTargets($id, self::source($id)['targets']));
-                $c = $s['config'] ?? [];
-                if (empty($c['enabled']) || !empty($s['paused']) || !$source['enabled']) {
-                    continue;
-                }
-                $rotate = self::rotationDue($source, $s);
-                if ($rotate || ($s['next_check_at'] ?? 0) <= time()) {
-                    self::run($id, $rotate ? 'rotate' : 'check', true);
-                }
+                self::execute($id, null, true);
             } catch (\Throwable $e) {
                 (new Diagnostics([]))->record('UPSTREAM_SCHEDULE_FAILED', ['source_id' => $id] + Diagnostics::errorSite($e), true);
             }
@@ -253,17 +246,26 @@ final class AccountManager
 
     private static function rotationDue(array $source, array $s): bool
     {
-        $c = $s['config'] ?? [];
-        if (AccountStore::suspended($s) || empty($c['rotation_verified']) || empty($c['sync_subscription']) || !$source['group_ids'] || !$source['targets'] || time() - ($s['rotation_at'] ?? 0) < 3600) {
+        $now = time();
+        if (AccountStore::suspended($s) || !$source['group_ids'] || !$source['targets'] || $now - ($s['rotation_at'] ?? 0) < 3600) {
             return false;
         }
-        if ($c['rotation_mode'] === 'interval') {
-            return time() - ($s['rotation_at'] ?? $s['rotation_anchor'] ?? time()) >= $c['rotation_days'] * 86400;
+        $lastRotation = max($s['rotation_policy_started_at'], $s['rotation_at'] ?? 0);
+        if ($now - $lastRotation >= $s['config']['rotation_interval_days'] * 86400) {
+            return true;
         }
-        if ($c['rotation_mode'] === 'user_expiry') {
-            return User::query()->whereIn('group_id', $source['group_ids'])
-                ->where('expired_at', '>', $s['expiry_cursor'] ?? time())
-                ->where('expired_at', '<=', time())->exists();
+        $expirations = User::query()->whereIn('group_id', $source['group_ids'])
+            ->where('expired_at', '>', $s['expiry_cursor'])
+            ->where('expired_at', '<=', $now);
+        if (empty($s['group_granted_at'])) {
+            return $expirations->exists();
+        }
+        $latest = $expirations->groupBy('group_id')->selectRaw('group_id, MAX(expired_at) AS latest_expiry')
+            ->pluck('latest_expiry', 'group_id');
+        foreach ($latest as $groupId => $expiry) {
+            if ($expiry > ($s['group_granted_at'][$groupId] ?? 0)) {
+                return true;
+            }
         }
         return false;
     }
@@ -272,7 +274,7 @@ final class AccountManager
     {
         AccountStore::locked($id, function () use ($id, $target, $source, $result) {
             $current = self::source($id);
-            $s = AccountStore::reconcileTargets($id, $current['targets']);
+            $s = AccountStore::read($id);
             if (!isset($s['config']) || $current['url'] !== $source['url'] || !in_array($target, $s['refresh_pending'] ?? [], true)) {
                 return;
             }
@@ -280,7 +282,7 @@ final class AccountManager
                 $s['refresh_pending'] = array_values(array_diff($s['refresh_pending'], [$target]));
                 AccountStore::write($id, $s);
                 if (!$s['refresh_pending']) {
-                    Notifier::enqueue($id, 'refreshed:'.($s['rotation_at'] ?? $s['checked_at'] ?? time()), '订阅桥接：'.$source['name'].'\n新订阅各格式已刷新；不支持的协议按转换器能力跳过。');
+                    Notifier::enqueue($id, 'refreshed:'.($s['rotation_at'] ?? $s['checked_at'] ?? time()), '订阅桥接：'.$source['name'].'\n新的 mihomo 订阅已刷新。');
                 }
             }
         });

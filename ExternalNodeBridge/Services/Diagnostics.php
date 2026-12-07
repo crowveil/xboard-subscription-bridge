@@ -48,8 +48,9 @@ final class Diagnostics
         if (!$error && !$this->active()) {
             return;
         }
+        $level = $error ? 'error' : 'debug';
         try {
-            $row = ['time' => gmdate('c'), 'event' => preg_match('/^[A-Z0-9_]{1,64}$/D', $event) ? $event : 'UNKNOWN', 'level' => $error ? 'error' : 'debug'];
+            $row = ['time' => gmdate('c'), 'event' => preg_match('/^[A-Z0-9_]{1,64}$/D', $event) ? $event : 'UNKNOWN', 'level' => $level];
             foreach (self::COUNTS as $k) {
                 if (isset($context[$k]) && is_numeric($context[$k])) {
                     $row[$k] = (int) $context[$k];
@@ -87,18 +88,33 @@ final class Diagnostics
     public function recent(int $limit = 300): array
     {
         $out = [];
-        foreach (['diagnostics.jsonl.1', 'diagnostics.jsonl'] as $name) {
-            $path = $this->dir().'/'.$name;
-            if (!is_file($path)) {
-                continue;
-            }
-            foreach (file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
-                $row = json_decode($line, true);
-                if (is_array($row) && strtotime($row['time'] ?? '') >= time() - 3 * 86400) {
-                    $out[] = $row;
-                }
-            }
+        foreach ($this->retainedRows() as $row) {
+            $out[] = $row;
         }
         return array_slice($out, -max(1, min(2000, $limit)));
+    }
+
+    private function retainedRows(): \Generator
+    {
+        $dir = $this->directory ?? storage_path('app/external-node-bridge');
+        $now = time();
+        $since = $now - 3 * 86400;
+        foreach (['diagnostics.jsonl.1', 'diagnostics.jsonl'] as $name) {
+            $path = $dir.'/'.$name;
+            if (!is_file($path) || !($stream = @fopen($path, 'rb'))) {
+                continue;
+            }
+            try {
+                while (($line = fgets($stream)) !== false) {
+                    $row = json_decode($line, true);
+                    $at = is_string($row['time'] ?? null) ? strtotime($row['time']) : false;
+                    if ($at !== false && $at >= $since && $at <= $now) {
+                        yield $at => $row;
+                    }
+                }
+            } finally {
+                fclose($stream);
+            }
+        }
     }
 }

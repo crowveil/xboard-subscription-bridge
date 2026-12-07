@@ -5,6 +5,35 @@ namespace Plugin\ExternalNodeBridge\Services\Upstream;
 /** Classify edge blocking before interpreting a panel's authentication response. */
 final class ResponseGuard
 {
+    public static function cloudflareChallenge(int $status, array $headers, string $body): bool
+    {
+        if (!in_array($status, [200, 403, 503], true)) {
+            return false;
+        }
+        $headers = array_change_key_case($headers, CASE_LOWER);
+        if (strtolower((string) ($headers['cf-mitigated'] ?? '')) === 'challenge') {
+            return true;
+        }
+        $html = str_contains(strtolower((string) ($headers['content-type'] ?? '')), 'text/html')
+            || preg_match('/^\s*<(?:!doctype|html)/i', $body);
+        return $html && (bool) preg_match('/cf-chl-|_cf_chl_opt|\/cdn-cgi\/challenge-platform|challenges\.cloudflare\.com|checking your browser/i', substr($body, 0, 131072));
+    }
+
+    /** Challenge or a Cloudflare block page; both can be retried once with clearance. */
+    public static function cloudflareEdge(int $status, array $headers, string $body): bool
+    {
+        if (self::cloudflareChallenge($status, $headers, $body)) {
+            return true;
+        }
+        if (!in_array($status, [403, 503], true)) {
+            return false;
+        }
+        $headers = array_change_key_case($headers, CASE_LOWER);
+        $html = str_contains(strtolower((string) ($headers['content-type'] ?? '')), 'text/html')
+            || preg_match('/^\s*<(?:!doctype|html)/i', $body);
+        return $html && (bool) preg_match('/attention required|sorry, you have been blocked|cf-error|cloudflare/i', substr($body, 0, 131072));
+    }
+
     public static function check(int $status, array $headers, string $body): void
     {
         $headers = array_change_key_case($headers, CASE_LOWER);

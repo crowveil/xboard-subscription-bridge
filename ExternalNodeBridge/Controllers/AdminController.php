@@ -5,27 +5,22 @@ namespace Plugin\ExternalNodeBridge\Controllers;
 use App\Http\Controllers\Controller;
 use App\Models\ServerGroup;
 use Illuminate\Http\Request;
-use Plugin\ExternalNodeBridge\Services\{BridgeException, ConsoleAccess, Converter, Diagnostics, Metadata, Refresher, Report, Settings};
-use Plugin\ExternalNodeBridge\Services\Upstream\{AccountManager, AccountStore, Notifier};
+use Plugin\ExternalNodeBridge\Services\{BridgeException, Diagnostics, Metadata, NodeCache, Preview, Refresher, Report, Settings};
+use Plugin\ExternalNodeBridge\Services\Upstream\{AccountManager, AccountStore, CloudflareHelper, Notifier};
 
 final class AdminController extends Controller
 {
-    private function action(callable $fn, bool $gated = true)
+    private function action(callable $fn)
     {
         try {
             \Plugin\ExternalNodeBridge\Services\RuntimeCompatibility::requireSupported();
-            Settings::requireEnabled();
-            $response = $gated ? ConsoleAccess::withOpen(fn ($state) => $fn(Settings::load(), $state)) : $fn(Settings::load());
+            $response = $fn(Settings::load());
             return $response->header('Cache-Control', 'private, no-store');
         } catch (BridgeException $e) {
             if ($e->reason === 'PLUGIN_RESTART_REQUIRED') {
                 (new Diagnostics(['debug' => false]))->record($e->reason, ['state' => 'runtime_mismatch'], true);
             }
-            $status = match ($e->reason) {
-                'CONSOLE_CLOSED' => 403,
-                'PLUGIN_RESTART_REQUIRED' => 503,
-                default => 422,
-            };
+            $status = $e->reason === 'PLUGIN_RESTART_REQUIRED' ? 503 : 422;
             return response()->json(['error' => $e->reason], $status)->header('Cache-Control', 'no-store');
         } catch (\Illuminate\Validation\ValidationException $e) {
             throw $e;
@@ -39,30 +34,21 @@ final class AdminController extends Controller
 
     public function settings()
     {
-        return $this->action(function ($c, $state) {
+        return $this->action(function ($c) {
             $revision = Settings::revision($c);
             unset($c['cache_revision']);
-            return response()->json(['config' => $c, 'revision' => $revision, 'targets' => Settings::TARGETS, 'groups' => ServerGroup::query()->orderBy('id')->get(['id', 'name']), 'debug_active' => (new Diagnostics($c))->active(), 'access' => $state]);
+            return response()->json([
+                'config' => $c, 'revision' => $revision, 'targets' => Settings::TARGETS,
+                'groups' => ServerGroup::query()->orderBy('id')->get(['id', 'name']),
+                'debug_active' => (new Diagnostics($c))->active(),
+            ]);
         });
     }
 
     public function session()
     {
-        return $this->action(fn ($c) => response()->json(['access' => ConsoleAccess::status(), 'version' => Metadata::version(), 'release' => Metadata::release(),
-            'summary' => ['sources' => count($c['sources']), 'enabled_sources' => count(array_filter($c['sources'], fn ($s) => $s['enabled'])), 'converter_url' => $c['converter_url']]]), false);
-    }
-
-    public function renew()
-    {
-        return $this->action(fn ($c) => response()->json(['access' => ConsoleAccess::renew()]), false);
-    }
-
-    public function close()
-    {
-        return $this->action(function ($c) {
-            ConsoleAccess::status(false, true);
-            return response()->json(['ok' => true]);
-        }, false);
+        return $this->action(fn ($c) => response()->json(['version' => Metadata::version(), 'release' => Metadata::release(),
+            'summary' => ['sources' => count($c['sources']), 'enabled_sources' => count(array_filter($c['sources'], fn ($s) => $s['enabled']))]]));
     }
 
     public function save(Request $request)
@@ -78,15 +64,15 @@ final class AdminController extends Controller
                 if (!is_array($source)) {
                     throw new BridgeException('CONFIG_INVALID');
                 }
-                if (empty($source['id'])) {
+                if (!isset($source['id']) || $source['id'] === '') {
                     $source['id'] = bin2hex(random_bytes(8));
                     $source['prefix'] ??= '['.($source['name'] ?? '外部').']';
-                } elseif (!isset($byId[$source['id']])) {
+                } elseif (!is_string($source['id']) || !isset($byId[$source['id']])) {
                     throw new BridgeException('SOURCE_ID_INVALID');
                 }
             }
             unset($source);
-            unset($incoming['cache_revision'], $incoming['debug'], $incoming['debug_until'], $incoming['retired_provider_keys'], $incoming['remove_provider_keys']);
+            unset($incoming['cache_revision'], $incoming['debug'], $incoming['debug_until']);
             $c = Settings::normalize(array_replace($old, $incoming));
             $groups = ServerGroup::query()->pluck('id')->map(fn ($id) => (string) $id)->all();
             foreach ($c['sources'] as $source) {
@@ -94,7 +80,8 @@ final class AdminController extends Controller
                     throw new BridgeException('GROUP_NOT_FOUND');
                 }
             }
-            AccountStore::lockedMany(array_keys($byId), function () use ($byId, $c, $request) {
+            $revision = $request->input('revision') ?? Settings::revision($old);
+            AccountStore::lockedMany(array_keys($byId), function () use ($byId, $c, $request, $revision) {
                 $incoming = array_column($c['sources'], null, 'id');
                 foreach ($byId as $id => $source) {
                     if (AccountStore::suspended(AccountStore::read($id)) && (!isset($incoming[$id]) || $incoming[$id]['url'] !== $source['url'])) {
@@ -104,13 +91,18 @@ final class AdminController extends Controller
                 if (!$request->input('revision') && array_filter(AccountManager::all(), fn ($s) => $s['configured'])) {
                     throw new BridgeException('SETTINGS_CHANGED');
                 }
-                Settings::save($c, $request->input('revision'));
-                foreach (array_intersect_key($incoming, $byId) as $id => $source) {
-                    AccountStore::reconcileTargets($id, $source['targets']);
-                }
-                foreach (array_diff(array_keys($byId), array_keys($incoming)) as $removed) {
-                    AccountStore::write($removed, []);
-                }
+                Settings::save($c, $revision, function () use ($incoming, $byId) {
+                    foreach (array_intersect_key($incoming, $byId) as $id => $source) {
+                        AccountStore::updateGroupGrants(
+                            $id,
+                            $byId[$id]['enabled'] ? $byId[$id]['group_ids'] : [],
+                            $source['enabled'] ? $source['group_ids'] : []
+                        );
+                    }
+                    foreach (array_diff(array_keys($byId), array_keys($incoming)) as $removed) {
+                        AccountStore::write($removed, []);
+                    }
+                });
             });
             (new Diagnostics($c))->record('CONFIG_SAVED', ['count' => count($c['sources'])]);
             $saved = Settings::load();
@@ -133,6 +125,18 @@ final class AdminController extends Controller
         });
     }
 
+    public function cfHelper(Request $request)
+    {
+        return $this->action(function () use ($request) {
+            $request->validate(['url' => 'required|string|max:2048']);
+            try {
+                return response()->json(CloudflareHelper::probe((string) $request->input('url')));
+            } catch (BridgeException $e) {
+                return response()->json(['reachable' => false, 'compatible' => false, 'error' => $e->reason]);
+            }
+        });
+    }
+
     public function status()
     {
         return $this->action(fn ($c) => response()->json(Report::make($c))->header('Cache-Control', 'no-store'));
@@ -150,21 +154,92 @@ final class AdminController extends Controller
         return $this->action(fn () => response()->json(\Plugin\ExternalNodeBridge\Services\DeploymentCheck::inspect(true)));
     }
 
-    public function health()
-    {
-        return $this->action(fn ($c) => response()->json((new Converter($c))->version(true)));
-    }
-
     public function refresh(Request $request)
     {
         return $this->action(function ($c) use ($request) {
-            $request->validate(['source_id' => 'required|string|max:32', 'target' => 'required|in:'.implode(',', Settings::TARGETS)]);
+            $request->validate(['source_id' => 'required|string|max:32', 'target' => 'sometimes|in:mihomo']);
             $source = collect($c['sources'])->firstWhere('id', $request->input('source_id'));
             if (!$source) {
                 throw new BridgeException('SOURCE_NOT_FOUND');
             }
-            $state = Refresher::create($c)->refresh($source, $request->input('target'), true);
-            return response()->json(['ok' => empty($state['error']) || $state['error'] === 'NO_COMPATIBLE_NODES', 'state' => $state]);
+            $state = Refresher::create($c)->refresh($source, 'mihomo', true);
+            $result = ['ok' => empty($state['error']) || $state['error'] === 'NO_COMPATIBLE_NODES', 'state' => $state];
+            if ($state['error'] === 'SOURCE_NOT_MIHOMO') {
+                $result['message'] = '机场未返回含 proxies 列表的 mihomo YAML，请核对上游订阅是否支持 Clash Verge Rev。';
+            }
+            return response()->json($result);
+        });
+    }
+
+    public function preview(Request $request)
+    {
+        return $this->action(function ($c) use ($request) {
+            $input = validator($request->query(), ['group_id' => 'required|integer'])->validate();
+            $groupId = (int) $input['group_id'];
+            if (!ServerGroup::query()->whereKey($groupId)->exists()) {
+                throw new BridgeException('GROUP_NOT_FOUND');
+            }
+            return response()->json(Preview::make($c, $groupId));
+        });
+    }
+
+    public function overview()
+    {
+        return $this->action(function ($c) {
+            $cache = new NodeCache($c, new Diagnostics($c));
+            $sources = $byGroup = [];
+            $totals = ['sources' => count($c['sources']), 'enabled_sources' => 0, 'external_nodes' => 0, 'failing_sources' => 0];
+            foreach ($c['sources'] as $source) {
+                $summary = $cache->summary($source);
+                unset($summary['source_id'], $summary['target']);
+                $sources[] = array_intersect_key($source, array_flip(['id', 'name', 'enabled', 'group_ids', 'interval'])) + $summary;
+                foreach ($source['group_ids'] as $id) {
+                    $byGroup[$id][] = $source['id'];
+                }
+                if ($source['enabled']) {
+                    $totals['enabled_sources']++;
+                    $totals['failing_sources'] += $summary['error'] !== null ? 1 : 0;
+                    if ($summary['usable'] && $source['group_ids'] && !AccountStore::suspended(AccountStore::read($source['id']))) {
+                        $totals['external_nodes'] += $summary['count'];
+                    }
+                }
+            }
+            $groups = ServerGroup::query()->orderBy('id')->get(['id', 'name'])->map(function (ServerGroup $group) use ($byGroup) {
+                $ids = $byGroup[$group->id] ?? [];
+                return ['id' => $group->id, 'name' => $group->name, 'source_ids' => $ids, 'source_count' => count($ids)];
+            });
+            return response()->json(['sources' => $sources, 'groups' => $groups, 'totals' => $totals]);
+        });
+    }
+
+    public function airport(Request $request)
+    {
+        return $this->action(function () use ($request) {
+            $input = $request->validate([
+                'config.panel_url' => 'required|string|max:4096', 'config.email' => 'required|email|max:254',
+                'config.password' => 'required|string|max:16384', 'prefix' => 'nullable|string|max:80',
+                'group_ids' => 'required|array|min:1', 'group_ids.*' => 'required|integer|distinct',
+                'revision' => 'required|string|size:64',
+            ]);
+            $groups = $input['group_ids'];
+            if (ServerGroup::query()->whereIn('id', $groups)->count() !== count($groups)) {
+                throw new BridgeException('GROUP_NOT_FOUND');
+            }
+            $result = \Plugin\ExternalNodeBridge\Services\Upstream\Airport::add(
+                \Plugin\ExternalNodeBridge\Services\CredentialInput::config($request),
+                $groups,
+                $input['revision'],
+                $input['prefix'] ?? null
+            );
+            return response()->json(['result' => $result]);
+        });
+    }
+
+    public function airportSync(Request $request)
+    {
+        return $this->action(function () use ($request) {
+            $input = $request->validate(['source_id' => 'required|string|max:32']);
+            return response()->json(\Plugin\ExternalNodeBridge\Services\Upstream\Airport::sync($input['source_id']));
         });
     }
 

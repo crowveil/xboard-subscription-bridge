@@ -1,33 +1,217 @@
 <?php
 
 use Illuminate\Http\Request;
-use Plugin\ExternalNodeBridge\Services\{Diagnostics, Settings};
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Plugin\ExternalNodeBridge\Services\{Diagnostics, PrivateStore, Settings};
+use Plugin\ExternalNodeBridge\Services\Upstream\{AccountManager, AccountStore};
+use Symfony\Component\Yaml\Yaml;
 
 final class AdminTest extends BridgeTestCase
 {
-    public function testSavingFormatsReconcilesPendingRefreshUnderSourceLock(): void
+    public static function groupExpiryCases(): array
     {
-        app('auth')->admin = (object) ['is_admin' => true];
-        $store = \Plugin\ExternalNodeBridge\Services\Upstream\AccountStore::class;
-        $store::save('a', ['enabled' => true, 'panel_url' => 'https://panel.example', 'auth_mode' => 'token', 'authorization' => 'synthetic-auth'], null);
-        $state = $store::read('a');
-        $state['refresh_pending'] = ['mihomo', 'singbox'];
-        $store::write('a', $state);
-        $settings = Settings::load();
-        $revision = Settings::revision($settings);
-        $settings['sources'][0]['targets'] = ['mihomo'];
-        $response = $this->callAdmin('POST', 'settings', ['config' => $settings, 'revision' => $revision]);
-        $this->assertSame(200, $response->getStatusCode(), $response->getContent());
-        $this->assertSame(['mihomo'], $store::read('a')['refresh_pending']);
+        return [
+            'new group expired before grant' => [2, -120, 0],
+            'existing group expired before edit' => [1, -120, 1],
+            'new group expired after grant' => [2, -30, 1],
+        ];
     }
 
-    protected function setUp(): void
+    public function testFailedGrantWriteRollsBackSettingsAndLeavesRevisionRetryable(): void
     {
-        parent::setUp();
-        $raw = Settings::raw();
-        $raw['console_open'] = true;
-        app(App\Services\Plugin\PluginConfigService::class)->updateConfig(Settings::CODE, $raw);
+        app('auth')->admin = (object) ['is_admin' => true];
+        AccountStore::save('a', ['enabled' => true, 'panel_url' => 'https://panel.example',
+            'auth_mode' => 'token', 'authorization' => 'synthetic-auth'], null);
+        $account = AccountStore::read('a');
+        $before = Settings::load();
+        $revision = Settings::revision($before);
+        $config = $before;
+        $config['sources'][0]['group_ids'] = [1, 2];
+        $body = ['config' => $config, 'revision' => $revision];
+        DB::unprepared("CREATE TRIGGER reject_grant_write BEFORE UPDATE ON external_node_bridge_store
+            WHEN OLD.name = 'upstream-a' BEGIN SELECT RAISE(ABORT, 'test grant write failure'); END");
+        $failure = $this->callAdmin('POST', 'settings', $body);
+        $this->assertSame(422, $failure->getStatusCode());
+        $this->assertSame('STORAGE_UNAVAILABLE', $failure->getData(true)['error']);
+        $after = Settings::load();
+        $this->assertSame($before['sources'][0]['group_ids'], $after['sources'][0]['group_ids']);
+        $this->assertSame($revision, Settings::revision($after));
+        $this->assertSame($account, AccountStore::read('a'));
+
+        DB::unprepared('DROP TRIGGER reject_grant_write');
+        $lockedAtCommit = false;
+        app('events')->listen(Illuminate\Database\Events\TransactionCommitted::class, function () use (&$lockedAtCommit) {
+            $lockedAtCommit = PrivateStore::tryLocked('settings', fn () => true) === null;
+        });
+        $retry = $this->callAdmin('POST', 'settings', $body);
+        $this->assertSame(200, $retry->getStatusCode());
+        $this->assertTrue($lockedAtCommit, 'The settings lock must cover the grant transaction through commit.');
+        $this->assertArrayHasKey(2, AccountStore::read('a')['group_granted_at']);
     }
+
+    #[DataProvider('groupExpiryCases')]
+    public function testEditingAuthorizedGroupsUsesEachGroupsGrantTime(int $user, int $expiryOffset, int $expectedResets): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        $now = time();
+        AccountStore::save('a', ['enabled' => true, 'adapter' => 'airport', 'panel_url' => 'https://panel.example',
+            'auth_mode' => 'token', 'authorization' => 'synthetic-auth'], null);
+        $state = AccountStore::read('a');
+        $state['rotation_policy_started_at'] = $state['expiry_cursor'] = $now - 86400;
+        $state['next_check_at'] = $now + 3600;
+        AccountStore::write('a', $state);
+
+        $config = Settings::load();
+        $revision = Settings::revision($config);
+        $config['sources'][0]['group_ids'] = [1, 2];
+        $response = $this->callAdmin('POST', 'settings', ['config' => $config, 'revision' => $revision]);
+        $this->assertSame(200, $response->getStatusCode(), $response->getContent());
+        $state = AccountStore::read('a');
+        $this->assertGreaterThanOrEqual($now, $state['group_granted_at'][2]);
+        // Model the grant as one minute ago and exercise expiry on either side of it.
+        $state['group_granted_at'][2] = $now - 60;
+        AccountStore::write('a', $state);
+        App\Models\User::where('id', $user)->update(['expired_at' => $now + $expiryOffset]);
+        $resets = 0;
+        Http::fake(function ($request) use (&$resets, $config) {
+            if (str_ends_with($request->url(), '/user/resetSecurity')) {
+                $resets++;
+                return Http::response(['data' => true]);
+            }
+            return Http::response(['data' => ['subscribe_url' => $resets ? 'https://upstream.example/rotated' : $config['sources'][0]['url'],
+                'uuid' => 'credential-'.$resets, 'expired_at' => null, 'u' => 0, 'd' => 0, 'transfer_enable' => 1000]]);
+        });
+        AccountManager::due();
+        $this->assertSame($expectedResets, $resets);
+        $this->assertSame($expectedResets ? 'complete' : null, AccountStore::summary('a')['rotation_phase']);
+    }
+
+    public function testAirportOnboardingAndDistribution(): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://panel.example/api/v1/guest/comm/config' => Http::response(['data' => ['app_name' => 'Test']]),
+            'https://panel.example/api/v1/passport/auth/login' => Http::response(['data' => ['auth_data' => 'synthetic-session']]),
+            'https://panel.example/api/v1/user/getSubscribe' => Http::response(['data' => [
+                'subscribe_url' => 'https://1.1.1.1/sub', 'uuid' => 'test', 'expired_at' => null, 'u' => 0, 'd' => 0, 'transfer_enable' => 1000,
+            ]]),
+            'https://1.1.1.1/sub' => Http::response(Yaml::dump(['proxies' => [self::node('airport-node')]], 6)),
+        ]);
+        $body = ['config' => ['panel_url' => 'https://panel.example', 'email' => 'test@example.test', 'password' => ' synthetic ',
+            'rotation_interval_days' => 1],
+            'prefix' => '测试机场', 'group_ids' => [1], 'revision' => Settings::revision(Settings::load())];
+        $response = $this->callAdmin('POST', 'airport', $body);
+        $this->assertSame(200, $response->getStatusCode(), $response->getContent());
+        $this->assertSame(1, $response->getData(true)['result']['count']);
+        $id = $response->getData(true)['result']['source_id'];
+        $this->assertSame(1, AccountStore::summary($id)['config']['rotation_interval_days']);
+        Http::assertSent(fn ($req) => $req->url() === 'https://1.1.1.1/sub' && $req->hasHeader('User-Agent', 'clash-verge/v2.5.10'));
+        Http::assertSent(fn ($req) => str_ends_with($req->url(), '/auth/login') && $req['password'] === ' synthetic ');
+        $this->assertStringContainsString('测试机场 airport-node', $this->subscribe('user-a-token', 'meta')->getContent());
+        $this->assertStringNotContainsString('airport-node', $this->subscribe('user-b-token', 'meta')->getContent());
+        $invalid = array_replace($body, ['prefix' => 'bad,prefix', 'revision' => Settings::revision(Settings::load())]);
+        $response = $this->callAdmin('POST', 'airport', $invalid);
+        $this->assertSame(422, $response->getStatusCode());
+        $this->assertSame('PREFIX_INVALID', $response->getData(true)['error']);
+        $this->assertSame(422, $this->callAdmin('POST', 'airport', $body)->getStatusCode());
+    }
+
+    public function testSavedSourceOrderControlsSubscriptionNodeOrder(): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        $this->cache('a', 'mihomo', [self::node('A node')]);
+        $this->cache('b', 'mihomo', [self::node('B node')]);
+        $config = Settings::load();
+        $config['sources'] = array_reverse($config['sources']);
+        $config['sources'][0]['group_ids'] = $config['sources'][1]['group_ids'] = [1];
+        $response = $this->callAdmin('POST', 'settings', [
+            'config' => $config, 'revision' => Settings::revision(Settings::load()),
+        ]);
+        $this->assertSame(200, $response->getStatusCode(), $response->getContent());
+        $this->assertSame(['b', 'a'], array_column(Settings::load()['sources'], 'id'));
+        $yaml = $this->subscribe('user-a-token', 'meta')->getContent();
+        $this->assertLessThan(strpos($yaml, '[a] A node'), strpos($yaml, '[b] B node'));
+    }
+
+    public function testRotationIntervalIsValidatedAndSavedPerAccount(): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        Http::fake();
+        $config = ['panel_url' => 'https://panel.example', 'auth_mode' => 'token', 'authorization' => 'synthetic'];
+        $a = AccountStore::save('a', $config, null);
+        AccountStore::save('b', $config, null);
+        $body = ['source_id' => 'a', 'revision' => $a['revision']];
+        foreach ([0, 366, 2.5, true, null] as $invalid) {
+            $response = $this->callAdmin('POST', 'account-save', $body + ['config' => ['rotation_interval_days' => $invalid]]);
+            $this->assertSame(422, $response->getStatusCode());
+            $this->assertSame($a['revision'], AccountStore::summary('a')['revision']);
+        }
+        $response = $this->callAdmin('POST', 'account-save', $body + ['config' => ['rotation_interval_days' => 365]]);
+        $this->assertSame(200, $response->getStatusCode());
+        $account = $response->getData(true)['account'];
+        $this->assertSame(365, $account['config']['rotation_interval_days']);
+        // An older client may edit other fields without submitting a rotation interval.
+        $response = $this->callAdmin('POST', 'account-save', ['source_id' => 'a', 'revision' => $account['revision'],
+            'config' => ['check_interval' => 7200]]);
+        $this->assertSame(200, $response->getStatusCode());
+        $accounts = array_column($this->callAdmin('GET', 'accounts')->getData(true)['accounts'], null, 'source_id');
+        $this->assertSame(365, $accounts['a']['config']['rotation_interval_days']);
+        $this->assertSame(30, $accounts['b']['config']['rotation_interval_days']);
+        Http::assertNothingSent();
+    }
+
+    public function testAirportSyncReadsAccountAdoptsNewUrlAndRefreshesExistingSource(): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        AccountStore::save('a', ['panel_url' => 'https://panel.example', 'adapter' => 'airport',
+            'auth_mode' => 'cookie', 'cookie' => 'session=synthetic', 'enabled' => true], null);
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://panel.example/api/v1/user/getSubscribe' => Http::response(['data' => [
+                'subscribe_url' => 'https://1.1.1.1/latest', 'uuid' => 'synthetic-uuid', 'plan' => ['name' => 'Gold'],
+                'expired_at' => null, 'u' => 40, 'd' => 20, 'transfer_enable' => 100,
+            ]]),
+            'https://1.1.1.1/latest' => Http::response(Yaml::dump(['proxies' => [self::node('Latest')]], 6)),
+        ]);
+        $response = $this->callAdmin('POST', 'airport-sync', ['source_id' => 'a']);
+        $this->assertSame(200, $response->getStatusCode(), $response->getContent());
+        $data = $response->getData(true);
+        $this->assertSame('a', $data['account']['source_id']);
+        $this->assertSame('Gold', $data['account']['info']['plan_name']);
+        $this->assertSame(40, $data['account']['info']['remaining_bytes']);
+        $this->assertSame([], $data['account']['refresh_pending']);
+        $this->assertSame(1, $data['result']['count']);
+        $this->assertSame('https://1.1.1.1/latest', Settings::load()['sources'][0]['url']);
+        $this->assertSame(['1'], Settings::load()['sources'][0]['group_ids']);
+        $this->assertStringNotContainsString('synthetic', $response->getContent());
+        $this->assertStringNotContainsString('/latest', $response->getContent());
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), '/getSubscribe') && $request->hasHeader('Cookie', 'session=synthetic'));
+        Http::assertSentCount(2);
+    }
+
+    public function testAirportSyncRefreshesUnlinkedSourceAndRejectsUncertainRotation(): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        $settings = Settings::load();
+        $settings['sources'][0]['url'] = 'https://1.1.1.1/manual';
+        Settings::save($settings);
+        Http::preventStrayRequests();
+        Http::fake(['https://1.1.1.1/manual' => Http::response(Yaml::dump(['proxies' => [self::node()]], 6))]);
+        $response = $this->callAdmin('POST', 'airport-sync', ['source_id' => 'a']);
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertNull($response->getData(true)['account']);
+        $this->assertSame(1, $response->getData(true)['result']['count']);
+
+        AccountStore::write('a', ['rotation' => ['phase' => 'reset_requested']]);
+        $blocked = $this->callAdmin('POST', 'airport-sync', ['source_id' => 'a']);
+        $this->assertSame(422, $blocked->getStatusCode());
+        $this->assertSame('UPSTREAM_ROTATION_PENDING', $blocked->getData(true)['error']);
+        Http::assertSentCount(1);
+    }
+
     private function callAdmin(string $method, string $path, array $body = [])
     {
         $router = app('router');
@@ -46,7 +230,7 @@ final class AdminTest extends BridgeTestCase
 
     public function testEveryAdminRouteRejectsAnonymousAndOrdinaryUsers(): void
     {
-        $routes = [['GET','session'],['POST','renew'],['POST','close'],['GET','settings'],['POST','settings'],['POST','debug'],['GET','status'],['GET','export'],['POST','health'],['POST','refresh'],['GET','accounts'],['POST','account-save'],['POST','account-action'],['POST','notifications'],['POST','preflight']];
+        $routes = [['GET','session'],['GET','settings'],['POST','settings'],['POST','debug'],['GET','status'],['GET','overview'],['GET','preview?group_id=1'],['GET','export'],['POST','refresh'],['POST','airport-sync'],['POST','airport'],['GET','accounts'],['POST','account-save'],['POST','account-action'],['POST','notifications'],['POST','preflight']];
         foreach ([null, (object)['is_admin' => false]] as $user) {
             app('auth')->admin = $user;
             foreach ($routes as [$method,$path]) {
@@ -85,6 +269,64 @@ final class AdminTest extends BridgeTestCase
         $response = $this->callAdmin('GET', 'export');
         $this->assertSame(422, $response->getStatusCode());
         $this->assertSame('PLUGIN_DISABLED', json_decode($response->getContent(), true)['error']);
+    }
+
+    public function testOverviewAndGroupPreviewAreReadOnlyAndMaskSecrets(): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        $GLOBALS['test_templates']['clashmeta'] = str_replace('proxies: [DIRECT]', 'proxies: []', $GLOBALS['test_templates']['clashmeta']);
+        $this->cache('a', 'mihomo', [self::node('Basic external')]);
+        $this->cache('b', 'mihomo', [self::node('Premium external')]);
+        $cache = new Plugin\ExternalNodeBridge\Services\NodeCache($this->settings, new Diagnostics($this->settings));
+        $entry = $cache->read($this->settings['sources'][0]);
+        $entry['via_helper'] = true;
+        $cache->write($this->settings['sources'][0], 'mihomo', $entry);
+        Http::fake();
+        $overview = $this->callAdmin('GET', 'overview');
+        $this->assertSame(200, $overview->getStatusCode(), $overview->getContent());
+        $this->assertTrue($overview->headers->hasCacheControlDirective('no-store'));
+        $data = json_decode($overview->getContent(), true);
+        $this->assertSame(2, $data['totals']['external_nodes']);
+        $this->assertSame(['a'], $data['groups'][0]['source_ids']);
+        $this->assertSame(['b'], $data['groups'][1]['source_ids']);
+        $this->assertTrue($data['sources'][0]['via_helper']);
+        $this->assertNull($data['sources'][1]['via_helper']);
+        $this->assertArrayNotHasKey('url', $data['sources'][0]);
+        $this->assertStringNotContainsString('UPSTREAM_SECRET', $overview->getContent());
+
+        $preview = $this->callAdmin('GET', 'preview?group_id=1');
+        $this->assertSame(200, $preview->getStatusCode(), $preview->getContent());
+        $this->assertTrue($preview->headers->hasCacheControlDirective('no-store'));
+        $data = json_decode($preview->getContent(), true);
+        $this->assertSame(1, $data['group_id']);
+        $this->assertSame(1, $data['external_count']);
+        $this->assertSame(['a'], array_column($data['sources'], 'id'));
+        $this->assertStringContainsString('Basic external', $data['yaml']);
+        $this->assertStringNotContainsString('Premium external', $data['yaml']);
+        $this->assertStringNotContainsString('EXTERNAL_PASSWORD', $preview->getContent());
+        $this->assertStringNotContainsString('UPSTREAM_SECRET', $preview->getContent());
+        $missing = $this->callAdmin('GET', 'preview?group_id=999');
+        $this->assertSame(422, $missing->getStatusCode());
+        $this->assertSame('GROUP_NOT_FOUND', json_decode($missing->getContent(), true)['error']);
+        Http::assertNothingSent();
+    }
+
+    public function testRefreshAcceptsOnlyTheSourceIdentifier(): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        $this->settings['sources'][0]['url'] = 'https://192.0.2.1/synthetic-subscription';
+        Settings::save($this->settings);
+        $source = $this->settings['sources'][0];
+        Http::preventStrayRequests();
+        Http::fake([$source['url'] => Http::response(Yaml::dump(['proxies' => [self::node()]]))]);
+        $response = $this->callAdmin('POST', 'refresh', ['source_id' => 'a']);
+        $this->assertSame(200, $response->getStatusCode(), $response->getContent());
+        $result = json_decode($response->getContent(), true);
+        $this->assertTrue($result['ok'], $response->getContent());
+        $this->assertSame('mihomo', $result['state']['target']);
+        $this->assertSame(1, $result['state']['count']);
+        Http::assertSentCount(1);
+        Http::assertSent(fn ($request) => $request->url() === $source['url'] && $request->hasHeader('User-Agent', 'clash-verge/v2.5.10'));
     }
 
     public function testDebugTogglePersistsSettingsAndExportIsNoStore(): void

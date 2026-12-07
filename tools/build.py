@@ -17,6 +17,7 @@ ROOT_FILES = {
     ".prettierignore",
     ".prettierrc.json",
     "AGENTS.md",
+    "CHANGELOG.md",
     "LICENSE",
     "README.md",
     "composer.json",
@@ -28,7 +29,7 @@ ROOT_FILES = {
     "publish.sh",
     "RELEASE_BASE",
 }
-SOURCE_DIRS = {"ExternalNodeBridge", "deploy", "docs", "tests", "tools", ".github"}
+SOURCE_DIRS = {"ExternalNodeBridge", "docs", "tests", "tools", ".github"}
 EXCLUDED = {"runtime", "__pycache__", "node_modules", "vendor", ".local"}
 SUFFIXES = {
     ".php",
@@ -41,7 +42,6 @@ SUFFIXES = {
     ".md",
     ".yaml",
     ".yml",
-    ".toml",
 }
 
 
@@ -111,7 +111,7 @@ def main():
     html_path = PLUGIN / "resources/assets/console.html"
     original = html_path.read_text()
     html = original
-    for name in ("console.css", "accounts.js", "console.js"):
+    for name in ("kit.css", "kit.js", "console.css", "console.js", "accounts.js"):
         query = digest(html_path.parent / name)[:12]
         html, count = re.subn(
             re.escape(name) + r"\?v=[^\"]+", f"{name}?v={query}", html
@@ -128,7 +128,7 @@ def main():
     destination = ROOT / "dist" / version
     destination.mkdir(parents=True, exist_ok=True)
     paths = source_files()
-    required = {"publish.sh", "tools/publish.py", "tools/release.py", "RELEASE_BASE",
+    required = {"publish.sh", "tools/publish.py", "tools/release.py", "RELEASE_BASE", "CHANGELOG.md",
                 ".github/workflows/test.yml", ".github/workflows/release.yml",
                 f"docs/releases/v{manifest.get('target_version', version) if manifest.get('release_channel') == 'development' else version}.md"}
     actual = {path.relative_to(ROOT).as_posix() for path in paths}

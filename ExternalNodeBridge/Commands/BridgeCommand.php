@@ -36,6 +36,9 @@ final class BridgeCommand extends Command
             if ($this->argument('action') !== 'refresh') {
                 throw new BridgeException('ACTION_INVALID');
             }
+            if ($this->option('target') && $this->option('target') !== 'mihomo') {
+                throw new BridgeException('TARGET_INVALID');
+            }
             $refresher = Refresher::create($c);
             $matched = false;
             $failed = false;
@@ -46,15 +49,10 @@ final class BridgeCommand extends Command
                 if (!$source['enabled'] || !$source['group_ids']) {
                     continue;
                 }
-                foreach ($source['targets'] as $target) {
-                    if ($this->option('target') && $target !== $this->option('target')) {
-                        continue;
-                    }
-                    $matched = true;
-                    $result = $refresher->refresh($source, $target, (bool) $this->option('force'));
-                    $failed = $failed || !empty($result['error']);
-                    $this->line(json_encode($result));
-                }
+                $matched = true;
+                $result = $refresher->refresh($source, 'mihomo', (bool) $this->option('force'));
+                $failed = $failed || !empty($result['error']);
+                $this->line(json_encode($result));
             }
             if (!$matched) {
                 throw new BridgeException('NO_ACTIVE_SOURCE_MATCHED');

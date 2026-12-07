@@ -2,7 +2,7 @@
 /node_modules/
 /dist/
 /tests/runtime/
-/.local/
+.local/
 /.phpunit.cache/
 /.php-cs-fixer.cache
 /.phpunit.result.cache

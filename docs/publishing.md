@@ -1,51 +1,47 @@
-# 在 Debian 发布
+# 发布指南
 
-发布入口位于源码根目录。Debian 机器只负责核验账号、审阅源码差异、向 `main` 推送提交并触发 GitHub Actions；PHP、Composer、Node.js、npm、浏览器测试、打包、标签和 GitHub Release 都在 GitHub 托管环境中完成。
+目标仓库为 `crowveil/xboard-subscription-bridge`。插件版本来自 `ExternalNodeBridge/config.json`。本项目维护当前版本的全新安装和日常使用，旧版升级和数据迁移由站点管理员自行处理。
 
-## 本机要求
+## 准备待审版本
 
-```bash
-sudo apt update
-sudo apt install -y git gh python3
-gh auth login
-gh auth status
+开发前对齐本仓库的远端 `main`，将开发所基于的完整提交 SHA 写入 `RELEASE_BASE`。在已有克隆中可用 `git fetch origin main` 和 `git rev-parse origin/main` 核对基准。
+
+同步更新项目首页、使用手册、CHANGELOG 和 `docs/releases/v<版本>.md`。版本说明记录目标 XBoard 的完整提交号和本版维护范围，发布时作为 GitHub Release 正文。在仓库根目录完成[开发与测试](development.md)，再核对实际改动。
+
+```sh
+git status --short --branch
+git diff --stat
+git ls-files --others --exclude-standard
+python3 tools/check_identity.py
+python3 tools/build.py --check --package
 ```
 
-必须使用 GitHub 账号 `crowveil`。发布工具使用临时克隆以及仓库级身份 `crowveil <330225440+crowveil@users.noreply.github.com>`，不修改全局 Git 配置，不复用下载目录中的 Git 历史。
+逐项审阅修改、删除和新文件。暂存拟发布内容后，用 `git diff --cached` 检查完整差异。提交使用仓库级的 `crowveil` 署名和 GitHub noreply 邮箱。运行 `python3 tools/check_identity.py --history` 还可核对现有提交的作者与提交者。
 
-## 正常发布新版本
+## 从已审阅的提交发布
 
-准备好版本号、CHANGELOG、`docs/releases/v<版本>.md`，并把 `RELEASE_BASE` 更新为修改所基于的远端 `main` 完整提交 SHA。然后运行：
+1. 维护者确认后提交并推送到 `main`。在 GitHub 的 Actions 打开该提交的 **Tests**。工作流先校验源码与控制台资源，构建安装 ZIP，再从 ZIP 解压插件，运行 PHP、前端、浏览器及发布工具测试。
+2. 该提交的 Tests 成功后，以 `crowveil` 账号打开 **Actions → Release → Run workflow**，选择 `main`。以下是本版的输入。
 
-```bash
+   | 字段              | 填写内容                                    |
+   | ----------------- | ------------------------------------------- |
+   | `version`         | `0.3.0`                                     |
+   | `confirmation`    | `PUBLISH v0.3.0`                            |
+   | `expected_commit` | 已通过 Tests 的 `main` 提交的完整 40 位 SHA |
+
+3. Release 核对提交、版本、提交人及该提交最近一次 `main` 推送测试的结果，构建并校验附件。工作流创建标签和草稿，上传并重新下载附件核对 SHA-256，随后公开发布。管理员下载 `ExternalNodeBridge-<版本>.zip`，开发者下载 `xboard-subscription-bridge-<版本>-source.zip`，两个 ZIP 共用一份 `SHA256SUMS`。
+
+## 使用发布脚本
+
+维护者也可以在含 Git、Python 3.9+ 和 GitHub CLI 的机器上使用发布脚本。先用 `gh auth status` 核对当前账号为 `crowveil`，并确认有推送工作流的权限。
+
+```sh
 bash publish.sh --notes
 bash publish.sh --check
-bash publish.sh
 ```
 
-`--notes` 离线显示当前版本的完整升级说明，不需要 gh 登录；同一文件会作为 GitHub Release 正文。`--check` 仅核验账号、远端、版本、控制台资源散列以及待提交差异，不进行远端写操作。正式发布要求输入 `PUBLISH v<版本>`。
+`--notes` 离线显示本版说明。`--check` 在临时仓库中把源码白名单应用到发布基准，展示将要提交的差异，并检查账号、远端和版本。审阅后执行 `bash publish.sh` 并输入对应的 `PUBLISH v<版本>`，脚本才提交并推送，等待 Tests 成功后触发 Release。
 
-脚本随后：
+## 中断与重试
 
-1. 将经过白名单筛选的源码应用到临时克隆，检查 `RELEASE_BASE`，并向 `main` 普通推送一个提交。
-2. 等待 `Tests` 工作流在该提交上成功。
-3. 触发 `Release` 工作流并等待结果。
-4. `Release` 工作流再次确认这个精确提交已有成功的 `Tests` 记录，然后执行确定性打包。
-5. 检查通过后才创建标签和 Release 草稿；上传并重新下载三个附件核对 SHA256 后公开发布。
-
-已经公开的版本不可覆盖；发现问题时应递增补丁版本。
-
-开发包带有 `release_channel: development`，发布脚本在联网之前停止，包括 `--check`。完成正式版验收后再更新 manifest 和发布说明。没有覆盖已发布版本的特殊入口；标签和已有附件内容不一致时停止，要求递增版本。
-
-## Actions 分工
-
-- `Tests`：只监听 `main` 的 push 和 pull request，不再因版本标签产生重复运行。
-- `Release`：只接受手动调度，由 `crowveil` 触发；核验同一提交的 Tests 结果后打包，拥有发布所需的 `contents: write`，不会重复运行整套 PHP / Node 测试。
-
-网络中断后可重新运行相同命令。若 `main` 已包含本次提交，脚本会验证它的父提交是否为 `RELEASE_BASE`，然后继续等待测试和触发发布，不会强制覆盖 `main`。
-
-发布脚本将完整的待发布提交 SHA 传给工作流。若 main 在测试后变化，或工作流实际检出的提交不同，立即停止。失败日志在终端打印的 Actions 链接查看；若仅测试环境发生临时故障，可在 GitHub 重跑失败的 Tests，再重新执行发布命令。
-
-`publish.sh`、`tools/publish.py` 和 workflow 是公开源码的一部分，不含 Token 或密码。Debian 使用已登录的 gh 凭据；Actions 使用 GitHub 给本仓库工作流的临时 `GITHUB_TOKEN`，不是个人 PAT。提交和标签元数据仍使用 crowveil 的公开身份，Release 的创建者可能显示为 `github-actions[bot]`。
-
-首次推送工作流需要你的 gh 凭据具有更新 workflow 的权限。若 GitHub 返回 workflow 权限不足，按错误提示为当前 crowveil 登录补充权限（经典 OAuth 登录可使用 `gh auth refresh -h github.com -s workflow`）；脚本不会自行增加权限或切换账号。
+Tests 失败时打开该提交的 Actions 日志。临时故障可重跑该次 Tests。若 `main` 已有其他提交，先整合并重新审阅。草稿附件上传中断时，对同一提交重新运行 Release，工作流会核对已有标签与附件，补全缺失的草稿附件。已经公开的版本如需修订，递增版本号并创建新版本说明。

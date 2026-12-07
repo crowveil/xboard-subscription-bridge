@@ -1,22 +1,16 @@
 {
   "name": "订阅桥接",
   "code": "external_node_bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "feature",
-  "description": "按 XBoard 权限组分发外部节点。在配置页复制控制台地址；关闭控制台不影响订阅。",
+  "description": "按 XBoard 权限组将第三方机场节点加入订阅。XBoard 原生选择客户端格式、过滤节点并生成配置，sing-box、Hiddify 和 SFM 按节点使用机场凭据。",
   "author": "crowveil",
   "config": {
-    "converter_url": {
+    "console_url": {
       "type": "string",
-      "default": "http://subconverter-extended:25500",
-      "label": "转换服务内网地址",
-      "description": "完整来源、权限组和诊断在独立控制台管理。现有配置会自动保留。"
-    },
-    "console_open": {
-      "type": "boolean",
-      "default": false,
-      "label": "开放管理控制台（60 分钟）",
-      "description": "启用插件后，此处自动显示完整控制台地址。开启并保存后复制地址打开，仍需同域 XBoard 管理员登录。到期或关闭不影响订阅分发。"
+      "default": "",
+      "label": "管理控制台地址",
+      "description": "在已登录 XBoard 管理员的同一浏览器中打开此地址，可收藏。仅用于显示，修改不会保存。"
     }
   }
 }

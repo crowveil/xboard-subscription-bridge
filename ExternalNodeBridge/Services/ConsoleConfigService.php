@@ -16,7 +16,7 @@ final class ConsoleConfigService extends PluginConfigService
     public function getConfig(string $pluginCode): array
     {
         $config = $this->inner->getConfig($pluginCode);
-        if ($pluginCode !== Settings::CODE || !isset($config['console_open']) ||
+        if ($pluginCode !== Settings::CODE || !isset($config['console_url']) ||
             !Plugin::where('code', Settings::CODE)->where('is_enabled', true)->exists()) {
             return $config;
         }
@@ -35,9 +35,7 @@ final class ConsoleConfigService extends PluginConfigService
             if ((bool) admin_setting('force_https', false)) {
                 $root = preg_replace('/^http:/', 'https:', $root);
             }
-            $url = $root.rtrim($request->getBasePath(), '/').'/plugins/'.Settings::CODE.'/console.html';
-            $config['console_open']['description'] = '开启并保存后，复制此完整地址到浏览器打开管理控制台：'
-                .$url.' 。仍需同域 XBoard 管理员登录。到期或关闭后停止管理操作，订阅分发继续运行。';
+            $config['console_url']['value'] = $root.rtrim($request->getBasePath(), '/').'/plugins/'.Settings::CODE.'/console.html';
         } catch (\Throwable) {
             // A malformed host must not break the native configuration form.
             return $config;
@@ -48,6 +46,10 @@ final class ConsoleConfigService extends PluginConfigService
 
     public function updateConfig(string $pluginCode, array $config): bool
     {
+        if ($pluginCode === Settings::CODE) {
+            // Display-only field: the address is derived from each admin request.
+            $config = [];
+        }
         return $this->inner->updateConfig($pluginCode, $config);
     }
 

@@ -1,7 +1,15 @@
 <?php
 
-use Plugin\ExternalNodeBridge\Services\{BridgeException, Converter, Diagnostics, Merger, NodeCache, Refresher, Report, Settings};
+use App\Http\Controllers\V1\Client\ClientController;
+use App\Models\User;
+use App\Services\Plugin\HookManager;
+use App\Services\ServerService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Plugin\ExternalNodeBridge\Services\{Diagnostics, ExternalNodeMapper, Merger, NodeCache, PrivateStore, Report, SubscriptionBridge};
 use Symfony\Component\Yaml\Yaml;
 
 final class BridgeTest extends BridgeTestCase
@@ -28,11 +36,8 @@ final class BridgeTest extends BridgeTestCase
             $r = $this->subscribe($token, 'meta', ['group_id' => 2]);
             $this->assertStringContainsString($yes, $r->getContent());
             $this->assertStringNotContainsString($no, $r->getContent());
-            $this->assertTrue($r->headers->hasCacheControlDirective('private'));
-            $this->assertTrue($r->headers->hasCacheControlDirective('no-store'));
-            $this->assertNotNull($r->headers->get('X-External-Bridge-Trace'));
         }
-        $this->assertSame(3, App\Services\ServerService::$calls, 'doSubscribe explicit servers must not recurse');
+        $this->assertSame(3, App\Services\ServerService::$calls, 'Each request fetches the native node list once');
     }
     public function testGroupRevocationAndPluginDisableTakeEffectWithExistingCache(): void
     {
@@ -46,7 +51,7 @@ final class BridgeTest extends BridgeTestCase
         App\Models\Plugin::query()->update(['is_enabled' => false]);
         $this->assertStringNotContainsString('[a] HK', $this->subscribe('user-a-token')->getContent());
     }
-    public function testCacheMissAndExpiryDoNotCallConverter(): void
+    public function testCacheMissAndExpiryDoNotCallUpstream(): void
     {
         Http::fake();
         $this->assertStringContainsString('Own-1', $this->subscribe('user-a-token')->getContent());
@@ -54,30 +59,96 @@ final class BridgeTest extends BridgeTestCase
         $this->assertStringNotContainsString('[a] HK', $this->subscribe('user-a-token')->getContent());
         Http::assertNothingSent();
     }
-    public function testShadowrocketPreservesOwnAndExternalCredentials(): void
+    public static function nativeClientRequests(): array
     {
-        $uri = 'trojan://EXTERNAL_PASSWORD@external.example:443#Outside';
-        $this->cache('a', 'shadowrocket', [$uri]);
-        $body = base64_decode($this->subscribe('user-a-token', 'shadowrocket')->getContent(), true);
-        $this->assertStringContainsString(explode('#', $uri)[0].'#%5Ba%5D%20Outside', $body);
-        $this->assertStringContainsString('user-a-private', $body);
-        $this->assertStringContainsString('STATUS=', $body);
+        return [
+            'mihomo uses native General fallback' => [null, 'mihomo/1.19.9', 'general'],
+            'default Clash Mi selects ClashMeta' => [null, self::CLASH_MI_USER_AGENT, 'meta'],
+            'custom literal ClashMi header selects plain Clash' => [null, 'ClashMi/1.0.0', 'clash'],
+            'native Verge selects ClashMeta' => [null, 'clash-verge/v2.4.0', 'meta'],
+            'native NekoBox selects ClashMeta' => [null, 'NekoBox/1.3.0', 'meta'],
+            'explicit meta wins over unknown UA' => ['meta', 'curl/8.0', 'meta'],
+            'explicit unknown flag wins over Verge UA' => ['unknown-fixture', 'clash-verge/v2.4.0', 'general'],
+            'Shadowrocket' => [null, 'Shadowrocket/2.2.0', 'shadowrocket'],
+            'sing-box' => [null, 'sing-box/1.12.0', 'sing-box'],
+            'plain Clash' => [null, 'clash/1.18.0', 'clash'],
+            'unknown falls back to General' => [null, 'curl/8.0', 'general'],
+            'explicit flag precedes compatible UA' => ['sing-box', 'Clash-Verge/2.0', 'sing-box'],
+            'custom header with competing protocols selects sing-box' => [null, 'Clash/1.0 (sing-box/1.12)', 'sing-box'],
+            'similar prefix follows native Clash matching' => [null, 'ClashMini/1.0', 'clash'],
+        ];
     }
-    public function testSingboxNativeResponseCanBeMerged(): void
+
+    #[DataProvider('nativeClientRequests')]
+    public function testNativeFormatsReturnOnlyAuthorizedExternalNodes(?string $flag, string $userAgent, string $format): void
     {
-        $this->cache('a', 'singbox', [['type' => 'trojan', 'tag' => 'Outside', 'server' => 'external.example', 'server_port' => 443, 'password' => 'EXTERNAL_PASSWORD', 'tls' => ['enabled' => true]]]);
-        $body = json_decode($this->subscribe('user-a-token', 'sing-box/1.12.0')->getContent(), true);
-        $byTag = array_column($body['outbounds'], null, 'tag');
-        $this->assertSame('EXTERNAL_PASSWORD', $byTag['[a] Outside']['password']);
-        $this->assertContains('[a] Outside', $byTag['Select']['outbounds']);
+        $GLOBALS['test_templates']['clashmeta'] = file_get_contents(dirname(__DIR__).'/ExternalNodeBridge/examples/mihomo.yaml');
+        $GLOBALS['test_templates']['clash'] = Yaml::dump([
+            'proxies' => [], 'proxy-groups' => [['name' => '📍 Plain Clash', 'type' => 'select', 'proxies' => []]], 'rules' => [],
+        ], 5);
+        // XBoard randomly picks a TLS fingerprint when a Trojan node has none.
+        $fixedFingerprint = static function (array $local): array {
+            $local[0]['protocol_settings']['utls'] = ['enabled' => true, 'fingerprint' => 'chrome'];
+            return $local;
+        };
+        HookManager::registerFilter('client.subscribe.servers', $fixedFingerprint, 10);
+        $tls = ['client-fingerprint' => 'firefox'];
+        $this->cache('a', 'mihomo', [self::node('Shared', 'fixture-a') + $tls]);
+        $this->cache('b', 'mihomo', [self::node('Shared', 'fixture-b') + $tls]);
+        foreach (['a' => 1, 'b' => 2] as $source => $id) {
+            $actual = $this->subscribe("user-{$source}-token", $flag, ['group_id' => 3 - $id], $userAgent);
+            // Render the same records through the real controller without running the bridge hook.
+            // A fresh request keeps any accidental flag rewrite in the bridge out of this baseline.
+            $query = $flag === null ? [] : ['flag' => $flag];
+            $headers = ['HTTP_USER_AGENT' => $userAgent, 'HTTP_HOST' => 'panel.example'];
+            $nativeRequest = Request::create('/api/v1/client/subscribe', 'GET', $query, [], [], $headers);
+            $user = User::findOrFail($id);
+            $servers = $fixedFingerprint(ServerService::getAvailableServers($user));
+            $servers[] = ExternalNodeMapper::map(self::node("[{$source}] Shared", "fixture-{$source}") + $tls);
+            $native = (new ClientController())->doSubscribe($nativeRequest, $user, $servers);
+            $this->assertSame(200, $actual->getStatusCode());
+            $this->assertSame($native->headers->get('Content-Type'), $actual->headers->get('Content-Type'));
+            $this->assertSame($native->headers->get('subscription-userinfo'), $actual->headers->get('subscription-userinfo'));
+            $body = $actual->getContent();
+            $this->assertSame($native->getContent(), $body);
+            if ($format === 'sing-box') {
+                $nodes = json_decode($body, true, flags: JSON_THROW_ON_ERROR)['outbounds'];
+                $trojans = array_filter($nodes, fn ($node) => $node['type'] === 'trojan');
+                $credentials = array_column($trojans, 'password', 'tag');
+            } elseif (in_array($format, ['clash', 'meta'], true)) {
+                $yaml = Yaml::parse($body);
+                $nodes = $yaml['proxies'];
+                $credentials = array_column($nodes, 'password', 'name');
+                $this->assertCount(2, $nodes);
+                $this->assertSame($format === 'meta' ? '🚀 节点选择' : '📍 Plain Clash', $yaml['proxy-groups'][0]['name']);
+                $this->assertSame(array_keys($credentials), $yaml['proxy-groups'][0]['proxies']);
+            } else {
+                $links = base64_decode($body, true);
+                $this->assertIsString($links);
+                $lines = preg_split('/\r?\n/', trim($links));
+                if ($format === 'shadowrocket') {
+                    $this->assertStringStartsWith('STATUS=', array_shift($lines));
+                }
+                $credentials = [];
+                foreach ($lines as $link) {
+                    $parts = parse_url($link);
+                    $this->assertSame('trojan', $parts['scheme']);
+                    parse_str($parts['query'], $options);
+                    $this->assertSame($format === 'shadowrocket', isset($options['tfo']));
+                    $credentials[rawurldecode($parts['fragment'])] = $parts['user'];
+                }
+            }
+            $this->assertSame(["Own-{$id}" => "user-{$source}-private", "[{$source}] Shared" => "fixture-{$source}"], $credentials);
+        }
     }
-    public function testMergeFailureReturnsExactOriginalResponse(): void
+
+    public function testUnusableDependencyFallsBackToExactNativeBody(): void
     {
         $original = $this->subscribe('user-a-token')->getContent();
-        $this->cache('a', 'mihomo', [self::node(), self::node()]);
+        $this->cache('a', 'mihomo', [self::node() + ['dialer-proxy' => 'Missing']]);
         $this->assertSame($original, $this->subscribe('user-a-token')->getContent());
-        $this->assertStringContainsString('DUPLICATE_SOURCE_NAME', json_encode((new Diagnostics($this->settings))->recent()));
     }
+
     public function testNativeAdminGateRejectsAnonymousAndNonAdmin(): void
     {
         $r = Illuminate\Http\Request::create('/admin/export');
@@ -92,7 +163,9 @@ final class BridgeTest extends BridgeTestCase
     {
         $log = new Diagnostics($this->settings);
         $log->record('CHECK', ['url' => 'https://secret.example/?token=LEAK', 'password' => 'LEAK', 'body' => 'LEAK', 'error' => 'https://secret.example', 'count' => 3, 'source_id' => 'a']);
-        $report = json_encode(Report::make($this->settings));
+        $this->cache('a', 'mihomo', [self::node()]);
+        $this->subscribe('user-a-token');
+        $report = json_encode(Report::make($this->settings), JSON_THROW_ON_ERROR);
         foreach (['LEAK', 'UPSTREAM_SECRET', 'EXTERNAL_PASSWORD', 'user-a-token', 'secret.example'] as $secret) {
             $this->assertStringNotContainsString($secret, $report);
         }
@@ -104,90 +177,70 @@ final class BridgeTest extends BridgeTestCase
     public function testCacheIsEncryptedAndRevisionInvalidatesIt(): void
     {
         $this->cache('a', 'mihomo', [self::node()]);
-        $dir = (new Diagnostics($this->settings))->dir();
-        $file = glob($dir.'/*.cache')[0];
-        $this->assertStringNotContainsString('EXTERNAL_PASSWORD', file_get_contents($file));
-        $c = $this->settings;
-        $c['cache_revision'] = 'next';
-        $cache = new NodeCache($c, new Diagnostics($c));
-        $this->assertSame([], $cache->read($c['sources'][0], 'mihomo'));
+        $source = $this->settings['sources'][0];
+        $cache = new NodeCache($this->settings, new Diagnostics($this->settings));
+        $payload = DB::table(PrivateStore::TABLE)->where('name', 'cache-'.$cache->key($source))->value('payload');
+        $this->assertIsString($payload);
+        $this->assertStringNotContainsString('EXTERNAL_PASSWORD', $payload);
+        $decoded = json_decode(Crypt::decryptString($payload), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame([self::node()], $decoded['nodes']);
+        $this->assertSame($decoded, $cache->read($source));
+        $c = array_replace($this->settings, ['cache_revision' => 'next']);
+        $this->assertSame([], (new NodeCache($c, new Diagnostics($c)))->read($source));
     }
-    public function testRetiredProviderGuardNeverSilentlyExposesOldSource(): void
+
+    public function testNativeFiltersAndTemplateApplyToTheMappedList(): void
     {
-        $raw = $this->settings;
-        unset($raw['retired_provider_keys']);
-        $raw['remove_provider_keys'] = ['old'];
-        $this->saveSettings(Settings::normalize($raw));
-        $GLOBALS['test_templates']['clashmeta'] = "proxies: []\nproxy-providers: {old: {url: 'https://example.test/secret'}}\nproxy-groups: []\nrules: []\n";
-        $this->assertSame(503, $this->subscribe('user-b-token')->getStatusCode());
-        $GLOBALS['test_templates']['clashmeta'] = "proxies: []\nproxy-groups: []\nrules: []\n";
-        $this->assertSame(200, $this->subscribe('user-b-token')->getStatusCode());
-        $this->assertArrayNotHasKey('remove_provider_keys', Settings::load());
+        $GLOBALS['test_settings']['show_protocol_to_server_enable'] = true;
+        $GLOBALS['test_templates']['clashmeta'] = Yaml::dump([
+            'proxies' => [],
+            'proxy-groups' => [['name' => '🚀 Group', 'type' => 'select', 'proxies' => ['DIRECT']]],
+            'rules' => ['MATCH,🚀 Group'],
+        ], 5);
+        $this->cache('a', 'mihomo', [
+            self::node('Exit'),
+            self::node('Relay') + ['dialer-proxy' => 'Exit'],
+            ['type' => 'wireguard', 'name' => 'Tunnel', 'server' => 'tunnel.example', 'port' => 51820,
+                'private-key' => base64_encode(str_repeat('p', 32))],
+        ]);
+        $full = Yaml::parse($this->subscribe('user-a-token', 'meta')->getContent());
+        $names = array_column($full['proxies'], 'name');
+        $this->assertSame(['[trojan]Own-1', '[trojan][a] Exit'], $names);
+        $this->assertSame(['DIRECT', ...$names], $full['proxy-groups'][0]['proxies']);
+        $this->assertSame('🚀 Group', $full['proxy-groups'][0]['name']);
+        $this->assertContains('MATCH,🚀 Group', $full['rules']);
+
+        $filter = $this->subscribe('user-a-token', 'meta', ['types' => 'trojan', 'filter' => 'Exit']);
+        $filtered = array_column(Yaml::parse($filter->getContent())['proxies'], 'name');
+        $this->assertContains('[trojan][a] Exit', $filtered);
+        $this->assertNotContains('[trojan]Own-1', $filtered);
+        $empty = $this->subscribe('user-a-token', 'meta', ['types' => 'vless']);
+        $this->assertEmpty(Yaml::parse($empty->getContent())['proxies']);
     }
-    public function testDependenciesAreRemappedAndBrokenChainsRemoved(): void
+
+    public function testVersionedNativeFormatFiltersExternalHysteria2(): void
     {
-        $nodes = [self::node('Exit'), self::node('Relay') + ['dialer-proxy' => 'Exit'], self::node('Broken') + ['dialer-proxy' => 'Missing'], self::node('Cycle') + ['dialer-proxy' => 'Cycle']];
-        $base = "proxies: []\nproxy-groups: []\nrules: []\n";
-        $out = \Plugin\ExternalNodeBridge\Services\TemplateBridge::prepare($base, 'mihomo', [['source_id' => 'a', 'nodes' => $nodes]], []);
-        $byName = $out[0];
-        $this->assertSame('[a] Exit', $byName['[a] Relay']['dialer-proxy']);
-        $this->assertCount(2, $byName);
-        $this->assertSame(2, $out[1]);
-    }
-    public function testTypesAndNameFilterApplyToExternalNodes(): void
-    {
-        $this->cache('a', 'mihomo', [self::node('HK'), self::node('US')]);
-        $body = $this->subscribe('user-a-token', 'meta', ['filter' => 'HK', 'types' => 'trojan'])->getContent();
-        $this->assertStringContainsString('[a] HK', $body);
-        $this->assertStringNotContainsString('[a] US', $body);
-    }
-    public function testRefreshUsesListModeAndRecoversFromTransientFailure(): void
-    {
-        $c = $this->settings;
-        $c['debug'] = false;
-        $log = new Diagnostics($c);
-        $cache = new NodeCache($c, $log);
-        $source = $c['sources'][0];
-        $ref = new Refresher($c, $log, $cache, new Converter($c));
-        Http::fake(['*' => Http::sequence()->push(Yaml::dump(['proxies' => [self::node()]], 6), 200)->push('secret error body', 503)->push('unsupported', 400)]);
-        $first = $ref->refresh($source, 'mihomo', true);
-        $this->assertTrue($first['usable']);
-        $second = $ref->refresh($source, 'mihomo', true);
-        $this->assertTrue($second['usable']);
-        $this->assertSame('CONVERTER_HTTP_ERROR', $second['error']);
-        $third = $ref->refresh($source, 'mihomo', true);
-        $this->assertFalse($third['usable']);
-        $this->assertSame(0, $third['count']);
-        Http::assertSent(fn ($r) => $r['target'] === 'clash' && $r['list'] === 'true' && $r['insert'] === 'false' && $r->hasHeader('User-Agent', 'clash.meta'));
-        $this->assertStringNotContainsString('secret error body', json_encode($log->recent()));
-    }
-    public function testMalformedAndProviderOutputAreRejected(): void
-    {
-        foreach (['<html>error</html>', "proxy-providers:\n  a: {type: http}\nproxies: []"] as $input) {
-            try {
-                Merger::extract($input, 'mihomo');
-                $this->fail('Expected rejection');
-            } catch (BridgeException $e) {
-                $this->assertContains($e->reason, ['OUTPUT_INVALID', 'PROVIDER_OUTPUT_REJECTED']);
-            }
+        $this->cache('a', 'mihomo', [self::node('Always'), [
+            'type' => 'hysteria2', 'name' => 'Hy2', 'server' => 'hy.example', 'port' => 443, 'password' => 'test',
+        ]]);
+        foreach (['verge/1.2.0' => false, 'verge/1.3.8' => true] as $ua => $supportsHy2) {
+            $response = $this->subscribe('user-a-token', null, [], $ua);
+            $this->assertSame(200, $response->getStatusCode());
+            $names = array_column(Yaml::parse($response->getContent())['proxies'], 'name');
+            $this->assertContains('[a] Always', $names);
+            $this->assertSame($supportsHy2, in_array('[a] Hy2', $names, true));
         }
     }
-    public function testOnlyExplicitGeneratorMappingsAreSupported(): void
+
+    public function testNodeLimitPreservesTheNativeListWithoutPartialInjection(): void
     {
-        $this->assertSame('mihomo', Merger::target('App\\Protocols\\Clash'));
-        $this->assertSame('mixed', Merger::target('App\\Protocols\\General'));
-        $this->assertNull(Merger::target('App\\Protocols\\Unrecognized'));
-        $this->assertSame('mihomo', Merger::target('App\\Protocols\\ClashMeta'));
-    }
-    public function testUpstreamUaIsValidatedAndSeparatesCache(): void
-    {
-        $this->cache('a', 'mihomo', [self::node()]);
-        $c = $this->settings;
-        $c['upstream_user_agent'] = 'Clash-Verge/test';
-        $cache = new NodeCache($c, new Diagnostics($c));
-        $this->assertSame([], $cache->read($c['sources'][0], 'mihomo'));
-        $c['upstream_user_agent'] = "clash.meta\r\nX-Injected: value";
-        $this->expectException(BridgeException::class);
-        Settings::normalize($c);
+        $own = array_map(static fn ($id) => ['name' => "Own {$id}"], range(1, Merger::MAX_NODES - 1));
+        $user = User::findOrFail(1);
+        $this->cache('a', 'mihomo', [self::node('Fits')]);
+        $combined = SubscriptionBridge::handle($own, $user);
+        $this->assertCount(Merger::MAX_NODES, $combined);
+        $this->assertSame('[a] Fits', end($combined)['name']);
+        $this->cache('a', 'mihomo', [self::node('Fits'), self::node('Exceeds limit')]);
+        $this->assertSame($own, SubscriptionBridge::handle($own, $user));
     }
 }

@@ -3,18 +3,19 @@
 namespace Plugin\ExternalNodeBridge\Services;
 
 use App\Models\Plugin;
-use App\Services\Plugin\PluginConfigService;
+use Illuminate\Support\Facades\DB;
 
 final class Settings
 {
     public const CODE = 'external_node_bridge';
-    public const TARGETS = ['mihomo', 'shadowrocket', 'singbox', 'stash', 'surge', 'surfboard', 'loon', 'quanx', 'mixed', 'sssub'];
+    /** Input format used for upstream fetching and the shared node cache. */
+    public const TARGETS = ['mihomo'];
 
     public static function defaults(): array
     {
-        return ['converter_url' => 'http://subconverter-extended:25500', 'upstream_user_agent' => 'clash.meta',
-            'cache_revision' => 'nodes-v2', 'debug' => false, 'debug_until' => 0, 'sources' => [],
-            'retired_provider_keys' => [], 'timeout' => 15, 'max_stale' => 86400];
+        return ['cf_helper_enabled' => true, 'cf_helper_url' => 'http://flaresolverr:8191',
+            'cache_revision' => 'nodes-v3', 'debug' => false, 'debug_until' => 0, 'sources' => [],
+            'timeout' => 15, 'max_stale' => 86400];
     }
 
     public static function requireEnabled(): void
@@ -26,63 +27,24 @@ final class Settings
 
     public static function load(): array
     {
-        $row = Plugin::query()->where('code', self::CODE)->first();
-        if (!$row || !$row->is_enabled) {
-            throw new BridgeException('PLUGIN_DISABLED');
-        }
-        $raw = self::raw($row);
-        return PrivateStore::locked('settings', function () use ($raw) {
-            $stored = PrivateStore::read('settings');
-            // Private storage owns source settings; the native form owns its declared fields.
-            if (!$stored) {
-                $stored = self::normalize($raw);
-                PrivateStore::write('settings', $stored);
-            }
-            return self::normalize(array_replace($stored, array_intersect_key($raw, ['converter_url' => true])));
-        });
-    }
-
-    public static function raw(?Plugin $row = null): array
-    {
-        $row ??= Plugin::query()->where('code', self::CODE)->first();
-        $raw = $row ? (is_array($row->config) ? $row->config : json_decode($row->config ?: '{}', true)) : [];
-        return is_array($raw) ? $raw : [];
+        self::requireEnabled();
+        return self::normalize(PrivateStore::read('settings'));
     }
 
     public static function normalize(array $raw): array
     {
         $defaults = self::defaults();
-        if (!isset($raw['retired_provider_keys']) && isset($raw['remove_provider_keys'])) {
-            $raw['retired_provider_keys'] = $raw['remove_provider_keys'];
-        }
         $c = array_replace($defaults, array_intersect_key($raw, $defaults));
-        foreach (['sources', 'retired_provider_keys'] as $key) {
-            if (is_string($c[$key])) {
-                $c[$key] = json_decode($c[$key], true);
-            }
-            if (!is_array($c[$key]) || !array_is_list($c[$key])) {
-                throw new BridgeException('CONFIG_INVALID');
-            }
+        if (!is_array($c['sources']) || !array_is_list($c['sources'])) {
+            throw new BridgeException('CONFIG_INVALID');
         }
-        foreach (['retired_provider_keys'] as $key) {
-            if (count($c[$key]) > 100) {
-                throw new BridgeException('CONFIG_INVALID');
-            }
-            foreach ($c[$key] as $value) {
-                if (!is_string($value) || $value === '' || strlen($value) > 256) {
-                    throw new BridgeException('CONFIG_INVALID');
-                }
-            }
-            $c[$key] = array_values(array_unique($c[$key]));
+        $c['cf_helper_enabled'] = filter_var($c['cf_helper_enabled'], FILTER_VALIDATE_BOOLEAN);
+        if (!is_string($c['cf_helper_url']) || !self::httpUrl($c['cf_helper_url'])
+            || strlen($c['cf_helper_url']) > 2048 || parse_url($c['cf_helper_url'], PHP_URL_QUERY)
+            || !in_array(parse_url($c['cf_helper_url'], PHP_URL_PATH) ?: '', ['', '/'], true)) {
+            throw new BridgeException('CF_HELPER_URL_INVALID');
         }
-        if (!is_string($c['converter_url']) || !self::httpUrl($c['converter_url']) || parse_url($c['converter_url'], PHP_URL_QUERY)) {
-            throw new BridgeException('CONVERTER_URL_INVALID');
-        }
-        $c['converter_url'] = rtrim($c['converter_url'], '/');
-        if (!is_string($c['upstream_user_agent']) || !preg_match('/^[\x20-\x7e]{1,256}$/D', $c['upstream_user_agent']) || trim($c['upstream_user_agent']) === '') {
-            throw new BridgeException('UPSTREAM_UA_INVALID');
-        }
-        $c['upstream_user_agent'] = trim($c['upstream_user_agent']);
+        $c['cf_helper_url'] = rtrim($c['cf_helper_url'], '/');
         $c['debug'] = filter_var($c['debug'], FILTER_VALIDATE_BOOLEAN);
         $c['debug_until'] = max(0, (int) $c['debug_until']);
         $c['timeout'] = max(2, min(30, (int) $c['timeout']));
@@ -111,25 +73,26 @@ final class Settings
                     throw new BridgeException('GROUPS_INVALID');
                 }
             }
-            $targets = $s['targets'] ?? self::TARGETS;
-            if (!is_array($targets) || !array_is_list($targets) || array_diff($targets, self::TARGETS)) {
-                throw new BridgeException('TARGET_INVALID');
-            }
             $prefix = (string) ($s['prefix'] ?? '['.$s['id'].']');
-            if (mb_strlen($prefix) > 80 || preg_match('/[\x00-\x1f,="\\\\]/', $prefix)) {
-                throw new BridgeException('PREFIX_INVALID');
-            }
+            self::assertPrefix($prefix);
             $s = [
                 'id' => $s['id'], 'name' => mb_substr((string) ($s['name'] ?? $s['id']), 0, 80),
                 'prefix' => $prefix,
                 'url' => $s['url'], 'group_ids' => array_values(array_unique(array_map('strval', $groups))),
-                'targets' => array_values(array_unique($targets)),
+                'airport' => ($s['airport'] ?? false) === true, 'targets' => self::TARGETS,
                 'enabled' => filter_var($s['enabled'] ?? false, FILTER_VALIDATE_BOOLEAN),
                 'interval' => max(300, min(86400, (int) ($s['interval'] ?? 3600))),
             ];
         }
         unset($s);
         return $c;
+    }
+
+    public static function assertPrefix(string $prefix): void
+    {
+        if (mb_strlen($prefix) > 80 || preg_match('/[\x00-\x1f,="\\\\]/', $prefix)) {
+            throw new BridgeException('PREFIX_INVALID');
+        }
     }
 
     public static function authorized(array $c, mixed $groupId, string $target): array
@@ -147,20 +110,21 @@ final class Settings
         return hash_hmac('sha256', json_encode(self::normalize($c)), (string) config('app.key'));
     }
 
-    public static function save(array $c, ?string $expectedRevision = null): void
+    public static function save(array $c, ?string $expectedRevision = null, ?\Closure $saveAccounts = null): void
     {
         $c = self::normalize($c);
-        PrivateStore::locked('settings', function () use ($c, $expectedRevision) {
-            $current = self::normalize(array_replace(PrivateStore::read('settings'), array_intersect_key(self::raw(), ['converter_url' => true])));
-            if ($expectedRevision !== null && !hash_equals(self::revision($current), $expectedRevision)) {
-                throw new BridgeException('SETTINGS_CHANGED');
-            }
-            PrivateStore::write('settings', $c);
+        PrivateStore::locked('settings', function () use ($c, $expectedRevision, $saveAccounts) {
+            DB::transaction(function () use ($c, $expectedRevision, $saveAccounts) {
+                $current = self::normalize(PrivateStore::read('settings'));
+                if ($expectedRevision !== null && !hash_equals(self::revision($current), $expectedRevision)) {
+                    throw new BridgeException('SETTINGS_CHANGED');
+                }
+                PrivateStore::write('settings', $c);
+                if ($saveAccounts !== null) {
+                    $saveAccounts();
+                }
+            });
         });
-        // Preserve access state; saving the console can never reopen it.
-        $raw = self::raw();
-        $raw['converter_url'] = $c['converter_url'];
-        app(PluginConfigService::class)->updateConfig(self::CODE, $raw);
     }
 
     public static function replaceSourceUrl(string $id, string $expectedUrl, string $url): void

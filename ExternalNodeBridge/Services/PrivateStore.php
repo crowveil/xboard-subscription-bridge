@@ -2,75 +2,108 @@
 
 namespace Plugin\ExternalNodeBridge\Services;
 
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
-/** Small encrypted state files, shared by web workers and the scheduler. */
+/**
+ * Encrypted key/value state in the database, shared by web workers and the scheduler.
+ * Locks use the XBoard cache store (Redis in production) so every process sees them.
+ */
 final class PrivateStore
 {
-    public static function locked(string $name, callable $callback): mixed
+    public const TABLE = 'external_node_bridge_store';
+    private const LOCK_PREFIX = 'external-node-bridge:lock:';
+    private const LOCK_SECONDS = 300;
+
+    public static function locked(string $name, callable $callback, int $wait = 20): mixed
     {
-        $dir = (new Diagnostics(['debug' => false]))->dir();
         try {
-            $lock = fopen($dir.'/'.$name.'.lock', 'c');
-        } catch (\Throwable) {
-            throw new BridgeException('STORAGE_UNAVAILABLE');
+            return Cache::lock(self::LOCK_PREFIX.$name, self::LOCK_SECONDS)->block($wait, $callback);
+        } catch (LockTimeoutException) {
+            throw new BridgeException('STORAGE_BUSY');
         }
-        if (!$lock) {
-            throw new BridgeException('STORAGE_UNAVAILABLE');
+    }
+
+    /** Runs the callback only when the lock is free; returns null otherwise. */
+    public static function tryLocked(string $name, callable $callback): mixed
+    {
+        $lock = Cache::lock(self::LOCK_PREFIX.$name, self::LOCK_SECONDS);
+        if (!$lock->get()) {
+            return null;
         }
         try {
-            try {
-                $ready = chmod($dir.'/'.$name.'.lock', 0600) && flock($lock, LOCK_EX);
-            } catch (\Throwable) {
-                throw new BridgeException('STORAGE_UNAVAILABLE');
-            }
-            if (!$ready) {
-                throw new BridgeException('STORAGE_UNAVAILABLE');
-            }
             return $callback();
         } finally {
-            flock($lock, LOCK_UN);
-            fclose($lock);
+            $lock->release();
         }
     }
 
     public static function read(string $name): array
     {
-        $file = (new Diagnostics(['debug' => false]))->dir().'/'.$name.'.state';
-        if (!is_file($file)) {
+        self::requireTable();
+        $payload = DB::table(self::TABLE)->where('name', $name)->value('payload');
+        if ($payload === null) {
             return [];
         }
-        if (!is_readable($file)) {
-            throw new BridgeException('STORAGE_UNAVAILABLE');
-        }
         try {
-            return json_decode(Crypt::decryptString(file_get_contents($file)), true, 64, JSON_THROW_ON_ERROR);
+            $data = json_decode(Crypt::decryptString($payload), true, 64, JSON_THROW_ON_ERROR);
         } catch (\Throwable) {
             throw new BridgeException('PRIVATE_STATE_UNREADABLE');
         }
+        return is_array($data) ? $data : [];
     }
 
     public static function write(string $name, array $data): void
     {
-        $file = (new Diagnostics(['debug' => false]))->dir().'/'.$name.'.state';
-        $temp = $file.'.'.bin2hex(random_bytes(6)).'.tmp';
-        $encrypted = Crypt::encryptString(json_encode($data, JSON_THROW_ON_ERROR));
+        self::requireTable();
         try {
-            if (file_put_contents($temp, $encrypted) === false) {
-                throw new BridgeException('STORAGE_UNAVAILABLE');
-            }
-            if (!chmod($temp, 0600)) {
-                throw new BridgeException('STORAGE_UNAVAILABLE');
-            }
-            if (!rename($temp, $file)) {
-                throw new BridgeException('STORAGE_UNAVAILABLE');
-            }
+            $payload = Crypt::encryptString(json_encode($data, JSON_THROW_ON_ERROR));
+            DB::table(self::TABLE)->upsert(
+                [['name' => $name, 'payload' => $payload, 'updated_at' => time()]],
+                ['name'],
+                ['payload', 'updated_at'],
+            );
+        } catch (BridgeException $e) {
+            throw $e;
         } catch (\Throwable) {
             throw new BridgeException('STORAGE_UNAVAILABLE');
-        } finally {
-            if (is_file($temp)) {
-                unlink($temp);
+        }
+    }
+
+    public static function delete(string $name): void
+    {
+        self::requireTable();
+        DB::table(self::TABLE)->where('name', $name)->delete();
+    }
+
+    /** @return list<string> */
+    public static function names(string $prefix = ''): array
+    {
+        self::requireTable();
+        return DB::table(self::TABLE)->where('name', 'like', str_replace(['%', '_'], ['\\%', '\\_'], $prefix).'%')
+            ->orderBy('name')->pluck('name')->all();
+    }
+
+    public static function ready(): bool
+    {
+        try {
+            return Schema::hasTable(self::TABLE);
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    private static function requireTable(): void
+    {
+        static $checked = false;
+        if (!$checked) {
+            if (!self::ready()) {
+                throw new BridgeException('STORE_TABLE_MISSING');
             }
+            $checked = true;
         }
     }
 }

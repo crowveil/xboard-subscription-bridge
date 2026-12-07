@@ -2,9 +2,11 @@
 
 namespace Plugin\ExternalNodeBridge;
 
+use App\Protocols\SingBox;
 use App\Services\Plugin\AbstractPlugin;
 use Illuminate\Console\Scheduling\Schedule;
 use Plugin\ExternalNodeBridge\Services\Diagnostics;
+use Plugin\ExternalNodeBridge\Services\ExternalSingBox;
 use Plugin\ExternalNodeBridge\Services\Refresher;
 use Plugin\ExternalNodeBridge\Services\Settings;
 use Plugin\ExternalNodeBridge\Services\SubscriptionBridge;
@@ -24,9 +26,6 @@ final class Plugin extends AbstractPlugin
     public function cleanup(): void
     {
         // XBoard calls cleanup on both disable and uninstall. Keep encrypted data.
-        $raw = Settings::raw();
-        $raw['console_open'] = false;
-        app(\App\Services\Plugin\PluginConfigService::class)->updateConfig(Settings::CODE, $raw);
         try {
             \Plugin\ExternalNodeBridge\Services\Assets::remove();
         } catch (\Throwable $e) {
@@ -49,12 +48,11 @@ final class Plugin extends AbstractPlugin
         }
         try {
             Settings::load();
-            \Plugin\ExternalNodeBridge\Services\ConsoleAccess::status();
         } catch (\Throwable) {
             (new Diagnostics(['debug' => false]))->record('SETTINGS_LOAD_FAILED', [], true);
         }
+        app()->bind(SingBox::class, ExternalSingBox::class);
         // Static callable identity avoids duplicate registrations in one request.
-        $this->filter('protocol.servers.filtered', [\Plugin\ExternalNodeBridge\Services\TemplateBridge::class, 'inject'], 10000);
         $this->filter('client.subscribe.servers', [SubscriptionBridge::class, 'handle'], 10000);
     }
 

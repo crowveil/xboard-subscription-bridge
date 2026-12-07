@@ -1,0 +1,11 @@
+# XBoard → 订阅模板 → ClashMeta
+# XBoard 使用此模板生成该用户可见的本站节点和已授权的机场节点。
+proxies: []
+
+proxy-groups:
+  - name: 🚀 节点选择
+    type: select
+    proxies: []
+
+# XBoard 在生成订阅时会向此列表写入本站订阅域名的直连规则。
+rules: []

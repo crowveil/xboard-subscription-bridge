@@ -104,7 +104,6 @@ class PublishTests(unittest.TestCase):
         with patch.object(publish, "api_optional", return_value={"draft": False}):
             with self.assertRaisesRegex(publish.PublishError, "递增版本号"):
                 publish.validate_release_state("0.2.0")
-            publish.validate_release_state("0.2.0", check_only=True)
         with patch.object(publish, "api_optional", return_value={"draft": True}):
             publish.validate_release_state("0.2.0")
 
@@ -199,6 +198,7 @@ class PublishTests(unittest.TestCase):
                 manifest["version"] = "0.1.1"
                 manifest.pop("release_channel", None)
                 manifest_path.write_text(json.dumps(manifest))
+                (base / "docs/releases/v0.1.1.md").write_text("Synthetic release notes\n")
             original_git(seed, "init", "--initial-branch=main")
             for key, value in (("user.name", publish.NAME), ("user.email", publish.EMAIL), ("commit.gpgsign", "false")):
                 original_git(seed, "config", "--local", key, value)
@@ -206,6 +206,8 @@ class PublishTests(unittest.TestCase):
             original_git(seed, "add", "--all")
             original_git(seed, "commit", "-m", "Synthetic base")
             base_sha = original_git(seed, "rev-parse", "HEAD").stdout.strip()
+            upstream_fixture = source / "tests/upstream/Whitespace.php"
+            upstream_fixture.write_bytes(b"<?php  \n")
             (source / "RELEASE_BASE").write_text(base_sha + "\n")
             original_git(root, "clone", "--bare", str(seed), str(bare))
             pushes = []
@@ -236,6 +238,18 @@ class PublishTests(unittest.TestCase):
             ), patch.object(publish, "wait_for_tests") as tests, patch.object(
                 publish, "dispatch_release"
             ) as dispatch, contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(publish, "api_optional", return_value={"draft": False}):
+                    with self.assertRaisesRegex(publish.PublishError, "版本已经发布"):
+                        publish.publish(check_only=True)
+                tag_ref = {"object": {"type": "commit", "sha": base_sha}}
+                with patch.object(publish, "api_optional", side_effect=[None, tag_ref]):
+                    with self.assertRaisesRegex(publish.PublishError, "已有标签"):
+                        publish.publish(check_only=True)
+                own_fixture = source / "tests/Whitespace.php"
+                own_fixture.write_bytes(b"<?php  \n")
+                with self.assertRaises(publish.PublishError):
+                    publish.publish(check_only=True)
+                own_fixture.unlink()
                 publish.publish(check_only=True)
                 self.assertFalse(pushes)
                 dispatch.assert_not_called()
@@ -255,6 +269,7 @@ class PublishTests(unittest.TestCase):
                 dispatch.assert_called_with("0.1.1", head)
                 self.assertEqual(len(pushes), 1)
                 self.assertEqual(original_git(bare, "rev-parse", "main^").stdout.strip(), base_sha)
+                self.assertEqual(original_git(bare, "show", "main:tests/upstream/Whitespace.php").stdout, "<?php  \n")
 
 
 class ReleaseTests(unittest.TestCase):
@@ -277,6 +292,7 @@ class ReleaseTests(unittest.TestCase):
             manifest["version"] = "0.1.1"
             manifest.pop("release_channel", None)
             manifest_path.write_text(json.dumps(manifest))
+            (checkout / "docs/releases/v0.1.1.md").write_text("Synthetic release notes\n")
             original_git(checkout, "init", "--initial-branch=main")
             for key, value in (("user.name", publish.NAME), ("user.email", publish.EMAIL),
                                ("commit.gpgsign", "false"), ("tag.gpgsign", "false")):

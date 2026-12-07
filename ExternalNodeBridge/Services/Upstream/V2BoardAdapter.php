@@ -55,6 +55,7 @@ final class V2BoardAdapter implements PanelAdapter
         return [
             'family' => 'v2board_compatible',
             'response_style' => ($body['status'] ?? null) === 'success' ? 'status_envelope' : 'data_envelope',
+            'plan_name' => is_string($data['plan']['name'] ?? null) ? mb_substr(trim($data['plan']['name']), 0, 160) : null,
             'subscribe_url' => $data['subscribe_url'],
             'credential_fingerprint' => is_string($uuid) && $uuid !== '' ? hash('sha256', $uuid) : null,
             'expired_at' => $data['expired_at'] === null ? null : (int) $data['expired_at'],
@@ -71,5 +72,10 @@ final class V2BoardAdapter implements PanelAdapter
         if (($body['data'] ?? null) !== true && (!is_string($body['data'] ?? null) || !Settings::httpUrl($body['data']))) {
             throw new Failure('UPSTREAM_RESET_UNCONFIRMED', 0, true);
         }
+    }
+
+    public function usedHelper(): bool
+    {
+        return $this->http->usedHelper();
     }
 }

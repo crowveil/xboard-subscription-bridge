@@ -1,7 +1,7 @@
 <?php
 
-use Illuminate\Support\Facades\{File, Http};
-use Plugin\ExternalNodeBridge\Services\{Assets, BridgeException, ConsoleAccess, Converter, DeploymentCheck, PrivateStore, Settings};
+use Illuminate\Support\Facades\{DB, File, Http};
+use Plugin\ExternalNodeBridge\Services\{Assets, BridgeException, Refresher, DeploymentCheck, PrivateStore, Settings};
 use Plugin\ExternalNodeBridge\Services\Upstream\{AccountStore, Notifier, PanelHttp};
 
 final class RecoveryTest extends BridgeTestCase
@@ -10,26 +10,38 @@ final class RecoveryTest extends BridgeTestCase
     {
         $runtime = \Plugin\ExternalNodeBridge\Services\RuntimeCompatibility::inspect();
         $this->assertTrue($runtime['compatible']);
-        $this->assertTrue($runtime['interfaces']['SubscriptionBridge::compose']);
-        $this->assertTrue($runtime['interfaces']['TemplateBridge::inject']);
+        $this->assertTrue($runtime['interfaces']['SubscriptionBridge::nodesForGroup']);
+        $this->assertTrue($runtime['interfaces']['ExternalNodeMapper::map']);
         $this->assertSame(getmypid(), $runtime['process_id']);
     }
 
-    public function testRebuildRestoresAllAssetsButExistingDirectoryIsNotRewritten(): void
+    public function testBootRestoresMissingAssetsAndSkipsACompleteInstallation(): void
     {
+        $plugin = new Plugin\ExternalNodeBridge\Plugin(Settings::CODE);
         File::deleteDirectory(Assets::destination());
-        (new Plugin\ExternalNodeBridge\Plugin(Settings::CODE))->boot();
+        $plugin->boot();
         foreach (Assets::FILES as $file) {
-            $this->assertSame(file_get_contents(Assets::source().'/'.$file), file_get_contents(Assets::destination().'/'.$file));
+            $this->assertFileEquals(Assets::source().'/'.$file, Assets::destination().'/'.$file);
         }
         file_put_contents(Assets::destination().'/console.html', 'existing page');
-        unlink(Assets::destination().'/accounts.js');
-        (new Plugin\ExternalNodeBridge\Plugin(Settings::CODE))->boot();
+        $plugin->boot();
         $this->assertSame('existing page', file_get_contents(Assets::destination().'/console.html'));
-        $this->assertFileDoesNotExist(Assets::destination().'/accounts.js');
-        $this->assertFalse(DeploymentCheck::inspect(true)['ok']);
-        Assets::publish(true, true);
-        $this->assertTrue(DeploymentCheck::inspect(true)['ok']);
+        unlink(Assets::destination().'/kit.js');
+        unlink(Assets::destination().'/kit.css');
+        $report = DeploymentCheck::inspect(true);
+        $this->assertFalse($report['ok']);
+        $this->assertFalse($report['checks']['public_kit.js']);
+        $this->assertFalse($report['checks']['public_kit.css']);
+        $this->assertTrue($report['checks']['store_table_exists']);
+        $this->assertTrue($report['checks']['private_state_readable']);
+        $plugin->boot();
+        foreach (Assets::FILES as $file) {
+            $this->assertFileEquals(Assets::source().'/'.$file, Assets::destination().'/'.$file);
+        }
+        $report = DeploymentCheck::inspect(true);
+        $this->assertTrue($report['ok']);
+        $this->assertFalse($report['write_probe']);
+        $this->assertStringContainsString('database', $report['persistence']);
     }
 
     public function testFailedPublishLeavesNoEmptySuccessDirectoryAndCanRetry(): void
@@ -75,11 +87,6 @@ final class RecoveryTest extends BridgeTestCase
         $manager = app(App\Services\Plugin\PluginManager::class);
         mkdir(public_path('plugins/other'));
         file_put_contents(public_path('plugins/other/keep'), 'keep');
-        $raw = Settings::raw();
-        $raw['console_open'] = true;
-        app(App\Services\Plugin\PluginConfigService::class)->updateConfig(Settings::CODE, $raw);
-        $this->assertTrue(ConsoleAccess::status()['open']);
-        ConsoleAccess::status(false, true);
         $this->assertDirectoryExists(Assets::destination());
         $this->assertSame($this->settings['sources'], Settings::load()['sources']);
         $this->assertTrue($manager->disable(Settings::CODE));
@@ -90,16 +97,16 @@ final class RecoveryTest extends BridgeTestCase
         $this->assertDirectoryDoesNotExist(Assets::destination());
         $this->assertTrue($manager->enable(Settings::CODE));
         $this->assertFileExists(Assets::destination().'/accounts.js');
-        $this->assertFalse(ConsoleAccess::status()['open']);
+        $this->assertSame($this->settings['sources'], Settings::load()['sources']);
     }
 
     public function testDisabledLongLivedServicesNeverSendNewNetworkRequests(): void
     {
         Http::fake();
-        $converter = new Converter($this->settings);
+        $refresher = Refresher::create($this->settings);
         $panel = new PanelHttp('https://panel.example/api/v1');
         App\Models\Plugin::query()->update(['is_enabled' => false]);
-        foreach ([fn () => $converter->convert($this->settings['sources'][0], 'mihomo'), fn () => $panel->json('GET', '/user/resetSecurity'), fn () => Notifier::flush()] as $action) {
+        foreach ([fn () => $refresher->refresh($this->settings['sources'][0]), fn () => $panel->json('GET', '/user/resetSecurity'), fn () => Notifier::flush()] as $action) {
             try {
                 $action();
                 $this->fail('Disabled service must stop');
@@ -120,14 +127,16 @@ final class RecoveryTest extends BridgeTestCase
 
     public function testDecryptionFailureIsVisibleWithoutOverwritingOriginalState(): void
     {
-        $file = storage_path('app/external-node-bridge/settings.state');
-        $original = file_get_contents($file);
+        $store = DB::table(PrivateStore::TABLE)->where('name', 'settings');
+        $original = $store->value('payload');
+        $this->assertIsString($original);
         app('config')->set('app.key', 'base64:'.base64_encode(str_repeat('z', 32)));
         app()->forgetInstance('encrypter');
         Illuminate\Support\Facades\Crypt::clearResolvedInstance('encrypter');
         $report = DeploymentCheck::inspect(true);
         $this->assertFalse($report['ok']);
         $this->assertSame('PRIVATE_STATE_UNREADABLE', $report['state']);
-        $this->assertSame($original, file_get_contents($file));
+        $this->assertFalse($report['checks']['private_state_readable']);
+        $this->assertSame($original, $store->value('payload'));
     }
 }

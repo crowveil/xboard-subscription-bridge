@@ -23,6 +23,9 @@ function subscribe_template($name)
 
 abstract class BridgeTestCase extends PHPUnit\Framework\TestCase
 {
+    // Default header example confirmed by the client maintainers in KaringX/clashmi#528.
+    protected const CLASH_MI_USER_AGENT = 'ClashMeta/1.19.28; mihomo/1.19.28';
+
     protected Illuminate\Foundation\Application $app;
     protected array $settings;
     protected function setUp(): void
@@ -81,6 +84,8 @@ abstract class BridgeTestCase extends PHPUnit\Framework\TestCase
             $t->increments('id');
             $t->string('name');
         });
+        // The plugin's own migration creates its encrypted state table.
+        (require dirname(__DIR__).'/ExternalNodeBridge/database/migrations/2026_12_02_000001_create_external_node_bridge_store.php')->up();
         $this->settings = Plugin\ExternalNodeBridge\Services\Settings::normalize(['debug' => true, 'sources' => [self::source('a', [1]), self::source('b', [2])]]);
         $this->saveSettings($this->settings);
         App\Models\ServerGroup::insert([['id' => 1,'name' => 'Basic'],['id' => 2,'name' => 'Premium']]);
@@ -119,7 +124,7 @@ abstract class BridgeTestCase extends PHPUnit\Framework\TestCase
     }
     public static function source(string $id, array $groups): array
     {
-        return ['id' => $id,'name' => $id,'url' => 'https://upstream.example/'.$id.'?token=UPSTREAM_SECRET','group_ids' => $groups,'targets' => ['mihomo','shadowrocket','singbox'],'enabled' => true,'interval' => 3600];
+        return ['id' => $id,'name' => $id,'url' => 'https://upstream.example/'.$id.'?token=UPSTREAM_SECRET','group_ids' => $groups,'enabled' => true,'interval' => 3600];
     }
     protected function saveSettings(array $c): void
     {
@@ -132,9 +137,16 @@ abstract class BridgeTestCase extends PHPUnit\Framework\TestCase
         $log = new Plugin\ExternalNodeBridge\Services\Diagnostics($this->settings);
         (new Plugin\ExternalNodeBridge\Services\NodeCache($this->settings, $log))->write($s, $target, ['nodes' => $nodes,'updated_at' => time() - $age,'attempted_at' => time(),'error' => null]);
     }
-    protected function subscribe(string $token, string $flag = 'meta', array $extra = []): Symfony\Component\HttpFoundation\Response
+    protected function subscribe(string $token, ?string $flag = 'meta', array $extra = [], ?string $userAgent = null): Symfony\Component\HttpFoundation\Response
     {
-        $r = Illuminate\Http\Request::create('/api/v1/client/subscribe', 'GET', array_merge(['token' => $token,'flag' => $flag], $extra));
+        $query = ['token' => $token];
+        if ($flag !== null) {
+            $query['flag'] = $flag;
+        }
+        $r = Illuminate\Http\Request::create('/api/v1/client/subscribe', 'GET', array_merge($query, $extra));
+        if ($userAgent !== null) {
+            $r->headers->set('User-Agent', $userAgent);
+        }
         $r->headers->set('Host', 'panel.example');
         $r->setUserResolver(fn () => app('auth')->current);
         $this->app->instance('request', $r);

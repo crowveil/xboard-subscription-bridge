@@ -7,7 +7,7 @@ use Illuminate\Support\Facades\File;
 /** Public assets are disposable; private state is never part of this lifecycle. */
 final class Assets
 {
-    public const FILES = ['console.html', 'console.css', 'console.js', 'accounts.js'];
+    public const FILES = ['console.html', 'kit.css', 'kit.js', 'console.css', 'console.js', 'accounts.js'];
 
     public static function source(): string
     {
@@ -19,18 +19,29 @@ final class Assets
         return public_path('plugins/'.Settings::CODE);
     }
 
+    private static function hasPublicFiles(string $directory): bool
+    {
+        clearstatcache();
+        foreach (self::FILES as $name) {
+            $file = $directory.'/'.$name;
+            if (!is_file($file) || !is_readable($file)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static function publish(bool $replace = false, bool $enabledOnly = false): void
     {
-        // Boot restores a missing directory; explicit repair validates individual resources.
-        if (!$replace && is_dir(self::destination())) {
+        $destination = self::destination();
+        if (!$replace && self::hasPublicFiles($destination)) {
             return;
         }
-        self::locked(function () use ($replace, $enabledOnly) {
+        self::locked(function () use ($destination, $replace, $enabledOnly) {
             if ($enabledOnly) {
                 Settings::requireEnabled();
             }
-            $destination = self::destination();
-            if (!$replace && is_dir($destination)) {
+            if (!$replace && self::hasPublicFiles($destination)) {
                 return;
             }
             $stage = $destination.'.stage-'.bin2hex(random_bytes(6));

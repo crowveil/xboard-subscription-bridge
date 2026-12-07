@@ -1,8 +1,10 @@
 // Real browser, synthetic authenticated API: no production credentials.
-const assert = require('node:assert/strict'),
-  fs = require('node:fs'),
-  path = require('node:path');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { chromium } = require('playwright');
+const { assets, pageUrl, mockApi, token, sourceName } = require('./ui_dom.cjs');
+
 (async () => {
   const portable = process.env.BRIDGE_CHROMIUM_MODULE
     ? require(process.env.BRIDGE_CHROMIUM_MODULE)
@@ -15,202 +17,137 @@ const { chromium } = require('playwright');
             process.env.BRIDGE_CHROMIUM_EXECUTABLE || (await portable.executablePath()),
           args: portable.args,
         }
-      : { args: ['--no-sandbox'] }),
+      : { executablePath: process.env.BRIDGE_CHROMIUM_EXECUTABLE, args: ['--no-sandbox'] }),
   });
   try {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 960 } }),
-      page = await context.newPage();
+    const context = await browser.newContext({ viewport: { width: 1280, height: 960 } });
+    const page = await context.newPage();
+    const state = mockApi();
     const errors = [];
-    page.on('pageerror', (e) => errors.push(e.message));
-    const targets = [
-      'mihomo',
-      'shadowrocket',
-      'singbox',
-      'stash',
-      'surge',
-      'surfboard',
-      'loon',
-      'quanx',
-      'mixed',
-      'sssub',
-    ];
-    let access = { open: true, expires_at: Math.floor(Date.now() / 1000) + 3600 };
-    let config = {
-      converter_url: 'http://subconverter:25500',
-      upstream_user_agent: 'clash.meta',
-      timeout: 15,
-      max_stale: 86400,
-      retired_provider_keys: [],
-      debug: false,
-      debug_until: 0,
-      sources: [
-        {
-          id: '1',
-          name: '现有来源',
-          prefix: '[1]',
-          url: 'https://upstream.example.test/subscribe?token=synthetic',
-          enabled: true,
-          interval: 3600,
-          group_ids: ['1'],
-          targets: ['mihomo', 'shadowrocket', 'singbox'],
-        },
-      ],
-    };
-    let saved = 0;
-    await context.addInitScript(() =>
-      localStorage.setItem(
-        'XBOARD_ACCESS_TOKEN',
-        JSON.stringify({ value: 'synthetic-admin-token' }),
-      ),
-    );
+    page.on('pageerror', (error) => errors.push(error));
+    await context.addInitScript((value) => {
+      localStorage.setItem('XBOARD_ACCESS_TOKEN', JSON.stringify({ value }));
+    }, token);
     await context.route('https://panel.test/**', async (route) => {
-      const req = route.request(),
-        url = new URL(req.url());
-      if (url.pathname.startsWith('/api/')) {
-        assert.equal(req.headers().authorization, 'synthetic-admin-token');
-        let data = {};
-        const action = url.pathname.split('/').pop();
-        if (!access.open && !['session', 'close'].includes(action))
-          return route.fulfill({ status: 403, json: { error: 'CONSOLE_CLOSED' } });
-        if (action === 'session')
-          data = {
-            access,
-            summary: {
-              sources: config.sources.length,
-              enabled_sources: config.sources.length,
-              converter_url: config.converter_url,
-            },
-            version: require('../ExternalNodeBridge/config.json').version,
-          };
-        else if (action === 'settings' && req.method() === 'POST') {
-          config = req.postDataJSON().config;
-          config.sources.forEach((s, i) => {
-            s.id ||= 'generated' + i;
-            s.prefix ??= '[' + s.name + ']';
+      const req = route.request();
+      const url = new URL(req.url());
+      try {
+        if (url.pathname.startsWith('/api/')) {
+          const { data, status } = state.request(
+            url,
+            req.method(),
+            req.headers().authorization,
+            req.postDataJSON(),
+          );
+          return await route.fulfill({
+            status,
+            json: data,
+            headers: { 'cache-control': 'no-store' },
           });
-          saved++;
-          data = { ok: true };
-        } else if (action === 'settings')
-          data = {
-            config,
-            targets,
-            groups: [
-              { id: 1, name: 'Administrator' },
-              { id: 2, name: 'Best Friends' },
-              { id: 3, name: 'Friends' },
-            ],
-            debug_active: config.debug,
-            access,
-          };
-        else if (action === 'debug') {
-          config.debug = req.postDataJSON().enabled;
-          data = { ok: true };
-        } else if (action === 'status' || action === 'export')
-          data = {
-            plugin_version: require('../ExternalNodeBridge/config.json').version,
-            converter_version: 'v1.9.6',
-            debug_active: config.debug,
-            debug_until: config.debug_until,
-            sources: [],
-            events: [{ event: 'UI_TEST', count: 3 }],
-          };
-        else if (action === 'health')
-          data = { ok: true, version: 'v1.9.6', checked_at: Math.floor(Date.now() / 1000) };
-        else if (action === 'renew') data = { access };
-        else if (action === 'close') {
-          access = { open: false, expires_at: 0 };
-          data = { ok: true };
-        } else if (action === 'refresh') data = { ok: true, state: { count: 3 } };
-        return route.fulfill({ json: data, headers: { 'cache-control': 'no-store' } });
+        }
+        return await route.fulfill({ path: path.join(assets, path.basename(url.pathname)) });
+      } catch (error) {
+        errors.push(error);
+        await route.abort();
       }
-      const name = path.basename(url.pathname),
-        file = path.join(__dirname, '../ExternalNodeBridge/resources/assets', name);
-      return route.fulfill({
-        body: fs.readFileSync(file),
-        contentType: name.endsWith('.html')
-          ? 'text/html'
-          : name.endsWith('.css')
-            ? 'text/css'
-            : 'application/javascript',
-      });
     });
-    await page.goto('https://panel.test/plugins/external_node_bridge/console.html');
-    await page.waitForSelector('#workspace:not([hidden])');
+    const nav = page.getByRole('navigation', { name: '管理页面' });
+    const go = (name) => nav.getByRole('link', { name, exact: true }).click();
+    const button = (name, root = page) => root.getByRole('button', { name, exact: true });
+    const notice = page.locator('#bridge-notice');
+    const main = page.locator('#bridge-page');
+    const gate = page.getByRole('region', { name: '管理访问' });
+    await page.goto(pageUrl);
+    await page.locator('[aria-label="桥接统计"]').waitFor();
     assert.equal(
-      await page.getByLabel('订阅地址', { exact: true }).inputValue(),
-      config.sources[0].url,
+      await nav.getByRole('link', { name: '概览' }).getAttribute('aria-current'),
+      'page',
     );
-    await page.getByRole('button', { name: '＋ 添加来源' }).click();
-    const source = page.locator('.source').nth(1);
-    await source.getByLabel('来源名称', { exact: true }).fill('新来源');
-    await source
-      .getByLabel('订阅地址', { exact: true })
-      .fill('https://new.example.test/sub?token=synthetic-new');
-    await source.getByLabel('Best Friends', { exact: true }).check();
-    await source.getByLabel('Friends', { exact: true }).check();
-    await page.locator('#save').click();
-    await page.waitForFunction(() =>
-      document.querySelector('#notice').textContent.includes('配置已保存'),
+    await page.goto(pageUrl + '#sources');
+    await page.waitForURL(pageUrl + '#sources');
+    assert.equal(await nav.getByRole('link', { name: '上游账户' }).count(), 0);
+    const edit = page.getByRole('dialog', { name: `编辑机场 · ${sourceName}` });
+    await button(`编辑 ${sourceName}`).click();
+    assert.equal(await edit.getByLabel('节点前缀', { exact: true }).inputValue(), '[1]');
+    await button('取消', edit).click();
+    await edit.waitFor({ state: 'hidden' });
+
+    await button('添加机场').click();
+    const source = page.getByRole('dialog', { name: '添加机场' });
+    const interval = source.getByRole('spinbutton', { name: '定期轮换间隔（天）', exact: true });
+    assert.equal(await interval.inputValue(), '30');
+    await interval.fill('14');
+    await source.getByLabel('机场网址', { exact: true }).fill('https://new.test');
+    await source.getByLabel('登录邮箱', { exact: true }).fill('test@example.test');
+    await source.getByLabel('登录密码', { exact: true }).fill('synthetic');
+    await source.getByLabel('节点前缀', { exact: true }).fill('机场A');
+    await source.getByLabel('朋友', { exact: true }).check();
+    await button('保存并同步', source).click();
+    await page.getByRole('heading', { name: 'new.test', exact: true }).waitFor();
+    assert.deepEqual(state.config.sources[1].group_ids, ['2']);
+    assert.equal(state.config.sources[1].prefix, '机场A');
+    const newAirport = page
+      .locator('article')
+      .filter({ has: page.getByRole('heading', { name: 'new.test', exact: true }) });
+    await newAirport
+      .getByRole('button', { name: '拖动调整 new.test 的顺序' })
+      .dragTo(page.locator('article').first(), { targetPosition: { x: 20, y: 4 } });
+    await page.waitForFunction(
+      () => document.querySelector('article h3')?.textContent === 'new.test',
     );
-    assert.equal(saved, 1);
-    assert.deepEqual(config.sources[1].group_ids, ['2', '3']);
-    assert.equal(config.sources[0].id, '1');
-    assert.equal(config.sources[1].targets.length, 10);
-    fs.mkdirSync(path.join(__dirname, 'runtime'), { recursive: true });
-    await page.screenshot({
-      path: path.join(__dirname, 'runtime/console-desktop.png'),
-      fullPage: true,
-    });
-    await page.getByRole('button', { name: '转换服务', exact: true }).click();
-    await page.locator('#health').click();
-    await page.waitForFunction(() =>
-      document.querySelector('#version-state').textContent.includes('连接成功'),
+    assert.deepEqual(
+      state.config.sources.map((s) => s.id),
+      ['source-2', 'source-1'],
     );
-    await page.getByRole('button', { name: '运行与调试', exact: true }).click();
-    await page.locator('#debug').click();
-    await page.waitForFunction(() => document.querySelector('#debug').textContent === '关闭 Debug');
-    assert.equal(config.debug, true);
+
+    await go('订阅预览');
+    await page.getByRole('combobox', { name: /^权限组/ }).selectOption('2');
     const download = page.waitForEvent('download');
-    await page.locator('#export').click();
-    assert.equal((await download).suggestedFilename(), 'external-node-bridge-diagnostics.json');
-    await page.getByRole('button', { name: '订阅来源', exact: true }).click();
-    await page.getByLabel('来源名称', { exact: true }).first().fill('未保存修改');
-    await page.locator('#close').click();
-    await page.waitForSelector('#close-dialog[open]');
-    await page.locator('#cancel-close').click();
-    assert.equal(await page.locator('#workspace').isVisible(), true);
-    await page.locator('#close').click();
-    await page.locator('#discard-close').click();
-    await page.waitForSelector('#landing:not([hidden])');
-    assert.equal(config.sources[0].name, '现有来源');
-    assert.equal(await page.locator('.source').count(), 0);
-    access = { open: true, expires_at: Math.floor(Date.now() / 1000) + 3600 };
-    await page.locator('#retry').click();
-    await page.waitForSelector('#workspace:not([hidden])');
-    await page.getByLabel('来源名称', { exact: true }).first().fill('保存后关闭');
-    await page.locator('#close').click();
-    await page.locator('#save-close').click();
-    await page.waitForSelector('#landing:not([hidden])');
-    assert.equal(config.sources[0].name, '保存后关闭');
-    assert.equal(saved, 2);
-    access = { open: true, expires_at: Math.floor(Date.now() / 1000) + 3600 };
-    await page.locator('#retry').click();
-    await page.waitForSelector('#workspace:not([hidden])');
+    await button('下载预览配置').click();
+    assert.equal((await download).suggestedFilename(), 'preview-2.yaml');
+    await go('机场管理');
+    const airport = page
+      .locator('article')
+      .filter({ has: page.getByRole('heading', { name: 'new.test', exact: true }) });
+    await airport.getByText('账户维护', { exact: true }).click();
+    await button('编辑账户', airport).click();
+    const accountDialog = page.getByRole('dialog', { name: '编辑账户 · new.test' });
+    await accountDialog.waitFor();
+    assert.equal(await accountDialog.getByLabel('账户密码').inputValue(), '');
+    await accountDialog.getByText('自动检查与轮换', { exact: true }).click();
+    await accountDialog.getByText(/检查账户时会同步上游最新订阅地址/).waitFor();
+    assert.equal(await accountDialog.getByRole('checkbox').count(), 1);
+    assert.equal(await accountDialog.getByLabel('检查间隔', { exact: true }).inputValue(), '21600');
+    const editDays = accountDialog.getByLabel('定期轮换间隔（天）', { exact: true });
+    assert.equal(await editDays.inputValue(), '14');
+    await editDays.fill('60');
+    await button('保存并同步', accountDialog).click();
+    await airport.getByText('授权组内用户套餐到期或满 60 天', { exact: true }).waitFor();
+    await go('设置与诊断');
+    await button('编辑通知').waitFor();
+    await page.getByLabel('请求超时（秒）', { exact: true }).fill('17');
+    await button('保存设置').click();
+    await notice.filter({ hasText: '配置已保存' }).waitFor();
+    assert.equal(state.config.timeout, 17);
+
+    const runtime = process.env.BRIDGE_SCREENSHOT_DIR || path.join(__dirname, 'runtime');
+    fs.mkdirSync(runtime, { recursive: true });
+    await go('机场管理');
+    await page.getByRole('heading', { name: 'new.test', exact: true }).waitFor();
+    await page.screenshot({ path: path.join(runtime, 'console-desktop.png'), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.screenshot({
-      path: path.join(__dirname, 'runtime/console-mobile.png'),
-      fullPage: true,
-    });
+    await page.screenshot({ path: path.join(runtime, 'console-mobile.png'), fullPage: true });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await page.evaluate(() =>
-      window.dispatchEvent(
-        new StorageEvent('storage', { key: 'EXTERNAL_BRIDGE_CLOSED', newValue: 'test' }),
-      ),
-    );
-    assert.equal(await page.locator('#workspace').isVisible(), false);
+
+    await page.evaluate(() => {
+      localStorage.removeItem('XBOARD_ACCESS_TOKEN');
+      window.dispatchEvent(new StorageEvent('storage', { key: 'XBOARD_ACCESS_TOKEN' }));
+    });
+    await gate.getByRole('heading', { name: '需要管理员登录' }).waitFor();
+    assert.equal(await main.isVisible(), false);
     assert.deepEqual(errors, []);
     console.log(
-      'PASS: plaintext URL, checkbox groups, stable IDs, save, version, Debug/export, three-way close, cross-tab revoke, desktop/mobile layout.',
+      'PASS: real browser console navigation, source edit/add, preview download, settings, logout and responsive layout.',
     );
   } finally {
     await browser.close();

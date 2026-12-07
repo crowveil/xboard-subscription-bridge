@@ -10,8 +10,7 @@ final class AccountStore
     {
         return ['enabled' => false, 'adapter' => 'auto', 'panel_url' => '', 'api_url' => '',
             'auth_mode' => 'password', 'email' => '', 'password' => '', 'authorization' => '', 'cookie' => '',
-            'check_interval' => 21600, 'remind_days' => 7, 'sync_subscription' => true,
-            'rotation_mode' => 'manual', 'rotation_days' => 7, 'rotation_verified' => false];
+            'check_interval' => 21600, 'rotation_interval_days' => 30];
     }
 
     public static function name(string $id): string
@@ -24,25 +23,17 @@ final class AccountStore
 
     public static function read(string $id): array
     {
-        return PrivateStore::read(self::name($id));
+        $state = PrivateStore::read(self::name($id));
+        if (!empty($state['config'])) {
+            $defaults = self::defaults();
+            $state['config'] = array_replace($defaults, array_intersect_key($state['config'], $defaults));
+        }
+        return $state;
     }
 
     public static function write(string $id, array $state): void
     {
         PrivateStore::write(self::name($id), $state);
-    }
-
-    /** Caller holds the source lock; cancelled formats are not completed refreshes. */
-    public static function reconcileTargets(string $id, array $targets): array
-    {
-        $state = self::read($id);
-        $pending = $state['refresh_pending'] ?? [];
-        $active = array_values(array_intersect($pending, $targets));
-        if ($active !== $pending) {
-            $state['refresh_pending'] = $active;
-            self::write($id, $state);
-        }
-        return $state;
     }
 
     public static function locked(string $id, callable $callback): mixed
@@ -81,7 +72,13 @@ final class AccountStore
                 $input[$key] = '';
             }
         }
-        $c = array_replace(self::defaults(), $previous, array_intersect_key($input, self::defaults()));
+        $defaults = self::defaults();
+        $c = array_replace($defaults, array_intersect_key($previous, $defaults), array_intersect_key($input, $defaults));
+        $days = $c['rotation_interval_days'];
+        if ((!is_int($days) && !(is_string($days) && ctype_digit($days))) || (int) $days < 1 || (int) $days > 365) {
+            throw new BridgeException('UPSTREAM_ROTATION_INTERVAL_INVALID');
+        }
+        $c['rotation_interval_days'] = (int) $days;
         // Empty password/header inputs retain the existing value, only within the same endpoint/account.
         foreach (['password', 'authorization', 'cookie'] as $key) {
             if (($input[$key] ?? null) === '' && isset($previous[$key])) {
@@ -94,7 +91,7 @@ final class AccountStore
                 throw new BridgeException('UPSTREAM_CREDENTIAL_CONTROL_CHARACTERS');
             }
         }
-        if (!in_array($c['adapter'], ['auto', 'v2board'], true) || !in_array($c['auth_mode'], ['password', 'token', 'cookie'], true)) {
+        if (!in_array($c['adapter'], ['auto', 'v2board', 'airport'], true) || !in_array($c['auth_mode'], ['password', 'token', 'cookie'], true)) {
             throw new BridgeException('UPSTREAM_ADAPTER_UNSUPPORTED');
         }
         if (!is_string($c['panel_url']) || !is_string($c['api_url']) || !is_string($c['email'])) {
@@ -124,19 +121,33 @@ final class AccountStore
                 $c[$key] = '';
             }
         }
-        foreach (['enabled', 'sync_subscription', 'rotation_verified'] as $key) {
-            $c[$key] = filter_var($c[$key], FILTER_VALIDATE_BOOLEAN);
-        }
+        $c['enabled'] = filter_var($c['enabled'], FILTER_VALIDATE_BOOLEAN);
         $c['check_interval'] = max(3600, min(86400, (int) $c['check_interval']));
-        $c['remind_days'] = max(1, min(30, (int) $c['remind_days']));
-        $c['rotation_days'] = max(1, min(90, (int) $c['rotation_days']));
-        if (!in_array($c['rotation_mode'], ['manual', 'interval', 'user_expiry'], true)) {
-            throw new BridgeException('UPSTREAM_CONFIG_INVALID');
-        }
-        if ($c['rotation_mode'] !== 'manual' && (!$c['rotation_verified'] || !$c['sync_subscription'])) {
-            throw new BridgeException('UPSTREAM_ROTATION_OPT_IN_REQUIRED');
-        }
         return $c;
+    }
+
+    /** Begin observing new expirations and a fresh rotation interval. Caller persists under the source lock. */
+    public static function startRotationPolicy(array &$state): void
+    {
+        $state['rotation_policy_started_at'] = time();
+        $state['expiry_cursor'] = $state['rotation_policy_started_at'];
+        unset($state['rotation_anchor'], $state['group_granted_at']);
+    }
+
+    /** Existing groups retain their expiry cursor when another group is added. Caller holds the source lock. */
+    public static function updateGroupGrants(string $id, array $before, array $after): void
+    {
+        $added = array_diff($after, $before);
+        if (!$added) {
+            return;
+        }
+        $state = self::read($id);
+        if (empty($state['config']['enabled']) || !isset($state['rotation_policy_started_at'])) {
+            return;
+        }
+        $grants = array_intersect_key($state['group_granted_at'] ?? [], array_flip($after));
+        $state['group_granted_at'] = array_replace($grants, array_fill_keys($added, time()));
+        self::write($id, $state);
     }
 
     public static function save(string $id, array $input, ?string $revision): array
@@ -156,9 +167,8 @@ final class AccountStore
             $state = $credentialsChanged ? [] : $old;
             $state['config'] = $config;
             $state['revision'] = bin2hex(random_bytes(12));
-            if ($credentialsChanged || !($oldConfig['enabled'] ?? false) || ($oldConfig['rotation_mode'] ?? '') !== $config['rotation_mode']) {
-                $state['expiry_cursor'] = time();
-                $state['rotation_anchor'] = time();
+            if ($config['enabled'] && (!($oldConfig['enabled'] ?? false) || !isset($state['rotation_policy_started_at']))) {
+                self::startRotationPolicy($state);
             }
             $state['next_check_at'] = 0;
             // Saving alone never resumes an edge block or repeats an uncertain reset.
@@ -184,8 +194,9 @@ final class AccountStore
             'last_step' => $s['last_step'] ?? null,
             'attempted_at' => $s['attempted_at'] ?? null, 'next_check_at' => $s['next_check_at'] ?? null,
             'rotation_at' => $s['rotation_at'] ?? null, 'rotation_phase' => $s['rotation']['phase'] ?? null,
-            'suspended' => self::suspended($s), 'info' => array_intersect_key($s['info'] ?? [], array_flip(['family', 'response_style', 'expired_at', 'used_bytes', 'total_bytes', 'remaining_bytes', 'reset_day', 'next_reset_at'])),
+            'suspended' => self::suspended($s), 'info' => array_intersect_key($s['info'] ?? [], array_flip(['family', 'response_style', 'plan_name', 'expired_at', 'used_bytes', 'total_bytes', 'remaining_bytes', 'reset_day', 'next_reset_at'])),
             'credential_changed' => $s['rotation']['credential_changed'] ?? null,
+            'access_via' => $s['access_via'] ?? null, 'access_at' => $s['access_at'] ?? null,
             'refresh_pending' => $s['refresh_pending'] ?? []];
         if ($diagnostic) {
             unset($result['config'], $result['revision'], $result['info']);

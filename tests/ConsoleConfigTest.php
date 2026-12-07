@@ -2,7 +2,8 @@
 
 use App\Services\Plugin\PluginConfigService;
 use Illuminate\Http\Request;
-use Plugin\ExternalNodeBridge\Services\ConsoleConfigService;
+use Illuminate\Support\Facades\DB;
+use Plugin\ExternalNodeBridge\Services\{ConsoleConfigService, PrivateStore};
 
 final class ConsoleConfigTest extends BridgeTestCase
 {
@@ -18,22 +19,26 @@ final class ConsoleConfigTest extends BridgeTestCase
     public function testNativePluginLoaderAddsUrlWithoutChangingValuesOrStorage(): void
     {
         $before = App\Models\Plugin::where('code', 'external_node_bridge')->value('config');
+        $settings = DB::table(PrivateStore::TABLE)->where('name', 'settings');
+        $beforeSettings = $settings->value('payload');
+        $this->assertIsString($beforeSettings);
         $native = (new PluginConfigService())->getConfig('external_node_bridge');
         $GLOBALS['test_settings']['app_url'] = 'https://frontend.example';
         app('url')->forceRootUrl('https://cdn.example');
         app()->instance('request', Request::create('https://admin.example:8443/api/v2/admin/plugin/getConfig'));
         $actual = $this->nativeService()->getConfig('external_node_bridge');
-        $this->assertStringContainsString('https://admin.example:8443/plugins/external_node_bridge/console.html', $actual['console_open']['description']);
-        unset($actual['console_open']['description'], $native['console_open']['description']);
+        $this->assertStringContainsString('https://admin.example:8443/plugins/external_node_bridge/console.html', $actual['console_url']['value']);
+        unset($actual['console_url']['value'], $native['console_url']['value']);
         $this->assertSame($native, $actual);
         $this->assertSame($before, App\Models\Plugin::where('code', 'external_node_bridge')->value('config'));
+        $this->assertSame($beforeSettings, $settings->value('payload'));
     }
 
     public function testUrlIsRecomputedAcrossRequestsAndUsesTrustedProxyHeaders(): void
     {
         $service = $this->nativeService();
         app()->instance('request', Request::create('http://first.example/api/config'));
-        $this->assertStringContainsString('http://first.example/plugins/', $service->getConfig('external_node_bridge')['console_open']['description']);
+        $this->assertStringContainsString('http://first.example/plugins/', $service->getConfig('external_node_bridge')['console_url']['value']);
         Request::setTrustedProxies(['10.0.0.1'], Request::HEADER_X_FORWARDED_HOST | Request::HEADER_X_FORWARDED_PROTO | Request::HEADER_X_FORWARDED_PORT);
         try {
             app()->instance('request', Request::create('http://internal.example/api/config', 'GET', [], [], [], [
@@ -42,7 +47,7 @@ final class ConsoleConfigTest extends BridgeTestCase
                 'HTTP_X_FORWARDED_PROTO' => 'https',
                 'HTTP_X_FORWARDED_PORT' => '9443',
             ]));
-            $description = $service->getConfig('external_node_bridge')['console_open']['description'];
+            $description = $service->getConfig('external_node_bridge')['console_url']['value'];
             $this->assertStringContainsString('https://second.example:9443/plugins/', $description);
             $this->assertStringNotContainsString('first.example', $description);
             $this->assertStringNotContainsString('internal.example', $description);
@@ -58,7 +63,7 @@ final class ConsoleConfigTest extends BridgeTestCase
             'REMOTE_ADDR' => '203.0.113.9', 'HTTP_X_FORWARDED_HOST' => 'untrusted.example',
         ]));
         $GLOBALS['test_settings']['force_https'] = true;
-        $description = $this->nativeService()->getConfig('external_node_bridge')['console_open']['description'];
+        $description = $this->nativeService()->getConfig('external_node_bridge')['console_url']['value'];
         $this->assertStringContainsString('https://admin.example/plugins/', $description);
         $this->assertStringNotContainsString('untrusted.example', $description);
     }
@@ -68,12 +73,12 @@ final class ConsoleConfigTest extends BridgeTestCase
         app()->instance('request', Request::create('https://admin.example/panel/index.php/api/config', 'GET', [], [], [], [
             'SCRIPT_NAME' => '/panel/index.php', 'SCRIPT_FILENAME' => '/public/panel/index.php', 'PHP_SELF' => '/panel/index.php/api/config',
         ]));
-        $description = $this->nativeService()->getConfig('external_node_bridge')['console_open']['description'];
+        $description = $this->nativeService()->getConfig('external_node_bridge')['console_url']['value'];
         $this->assertStringContainsString('https://admin.example/panel/plugins/', $description);
         $this->assertStringNotContainsString('index.php', $description);
     }
 
-    public function testDisablingPluginLeavesNativeDescriptionEvenWithExistingWrapper(): void
+    public function testDisablingPluginLeavesNativeFormEvenWithExistingWrapper(): void
     {
         $service = $this->nativeService();
         App\Models\Plugin::where('code', 'external_node_bridge')->update(['is_enabled' => false]);
@@ -86,10 +91,10 @@ final class ConsoleConfigTest extends BridgeTestCase
         $other = ['field' => ['type' => 'string', 'description' => 'unchanged', 'value' => 'value']];
         $inner->shouldReceive('getConfig')->once()->with('other_plugin')->andReturn($other);
         $inner->shouldReceive('getDbConfig')->once()->with('other_plugin')->andReturn(['field' => 'value']);
-        $inner->shouldReceive('updateConfig')->once()->with('external_node_bridge', ['console_open' => true])->andReturn(true);
+        $inner->shouldReceive('updateConfig')->once()->with('external_node_bridge', [])->andReturn(true);
         $service = new ConsoleConfigService($inner);
         $this->assertSame($other, $service->getConfig('other_plugin'));
         $this->assertSame(['field' => 'value'], $service->getDbConfig('other_plugin'));
-        $this->assertTrue($service->updateConfig('external_node_bridge', ['console_open' => true]));
+        $this->assertTrue($service->updateConfig('external_node_bridge', ['console_url' => 'https://x.example/']));
     }
 }

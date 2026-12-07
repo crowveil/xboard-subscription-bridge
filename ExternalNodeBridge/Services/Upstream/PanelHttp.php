@@ -3,85 +3,141 @@
 namespace Plugin\ExternalNodeBridge\Services\Upstream;
 
 use Illuminate\Support\Facades\Http;
+use Plugin\ExternalNodeBridge\Services\{BridgeException, Settings};
 
-/** One bounded request, no redirects, retries, credential forwarding or challenge solving. */
+/**
+ * Account transport that solves a Cloudflare challenge at most once per
+ * operation: the clearance outlives the request that triggered it so probe,
+ * login and subscription each replay locally instead of asking the container
+ * to repeat the whole browser round trip.
+ */
 final class PanelHttp
 {
-    public function __construct(private string $baseUrl, private int $timeout = 10, private ?\Closure $observe = null)
+    /** @var array{user_agent: ?string, cookie: string}|null */
+    private ?array $clearance = null;
+    private bool $helperUsed = false;
+
+    public function __construct(private string $baseUrl, private int $timeout = 10, private ?\Closure $observe = null, private string $sourceId = '')
     {
+    }
+
+    public function usedHelper(): bool
+    {
+        return $this->helperUsed;
     }
 
     public function json(string $method, string $path, array $body = [], string $authorization = '', string $cookie = ''): array
     {
-        \Plugin\ExternalNodeBridge\Services\Settings::requireEnabled();
-        $allowed = ['/guest/comm/config', '/passport/auth/login', '/user/getSubscribe', '/user/info', '/user/resetSecurity'];
-        if (!in_array($path, $allowed, true)) {
-            throw new Failure('UPSTREAM_ENDPOINT_INVALID');
-        }
+        $config = Settings::load();
         if ($this->observe) {
-            ($this->observe)([
-                '/guest/comm/config' => 'probe', '/passport/auth/login' => 'login',
-                '/user/getSubscribe' => 'subscription', '/user/info' => 'account_info',
-                '/user/resetSecurity' => 'reset',
-            ][$path]);
-        }
-        $headers = ['Accept' => 'application/json', 'User-Agent' => 'XBoard-Subscription-Bridge/0.2'];
-        foreach (['Authorization' => $authorization, 'Cookie' => $cookie] as $key => $value) {
-            if ($value !== '') {
-                if (preg_match('/[\r\n\x00]/', $value) || strlen($value) > 16384) {
-                    throw new Failure('UPSTREAM_CREDENTIAL_INVALID', 0, true);
-                }
-                $headers[$key] = $value;
-            }
+            ($this->observe)($path);
         }
         try {
-            $deadline = microtime(true) + $this->timeout;
-            $client = Http::withOptions(['stream' => true, 'allow_redirects' => false, 'read_timeout' => $this->timeout])
-                ->connectTimeout(3)->timeout($this->timeout)->withHeaders($headers)->asForm();
-            $response = $method === 'POST' ? $client->post($this->baseUrl.$path, $body) : $client->get($this->baseUrl.$path);
-            $stream = $response->toPsrResponse()->getBody();
-            $text = '';
+            return $this->attempt($method, $path, $body, $authorization, $cookie, $this->clearance);
+        } catch (Failure $error) {
+            if (!in_array($error->reason, ['UPSTREAM_SECURITY_CHALLENGE', 'UPSTREAM_SECURITY_BLOCKED'], true)) {
+                throw $error;
+            }
+            // A reset may already have taken effect upstream; never send it twice.
+            if ($path === '/user/resetSecurity') {
+                throw new Failure('CF_HELPER_RESET_NOT_RETRIED', $error->httpStatus, true);
+            }
+            // One container solve yields a clearance cookie and the matching UA;
+            // every later request in this operation replays locally with them.
             try {
-                while (!$stream->eof()) {
-                    if (microtime(true) > $deadline) {
-                        throw new Failure('UPSTREAM_NETWORK_ERROR');
-                    }
-                    $chunk = $stream->read(32768);
-                    if ($chunk === '' && !$stream->eof()) {
-                        throw new Failure('UPSTREAM_NETWORK_ERROR');
-                    }
-                    $text .= $chunk;
-                    if (strlen($text) > 1048576) {
-                        throw new Failure('UPSTREAM_RESPONSE_TOO_LARGE', $response->status(), true);
-                    }
+                $this->clearance = CloudflareHelper::clearance($config, $this->baseUrl.$path);
+                $this->helperUsed = true;
+            } catch (BridgeException $helper) {
+                $this->clearance = null;
+                if ($authorization === '' && $cookie === '') {
+                    // Without a clearance the container can still carry the request.
+                    return $this->decode($this->throughHelper($config, $method, $path, $body, $error), $path);
                 }
-            } finally {
-                $stream->close();
+                throw new Failure($helper->reason, $error->httpStatus, true);
             }
-            ResponseGuard::check($response->status(), ['content-type' => $response->header('Content-Type'), 'cf-mitigated' => $response->header('cf-mitigated')], $text);
-            $data = json_decode($text, true);
-            if (!is_array($data)) {
-                throw new Failure('UPSTREAM_RESPONSE_INVALID', $response->status(), true);
-            }
-            if (!$response->successful() || !array_key_exists('data', $data) || (isset($data['status']) && !in_array($data['status'], ['success', true, 200], true)) || !empty($data['error'])) {
-                $message = is_string($data['message'] ?? null) ? $data['message'] : '';
-                if (preg_match('/captcha|turnstile|验证|challenge/i', $message)) {
-                    throw new Failure('UPSTREAM_VERIFICATION_REQUIRED', $response->status(), true);
+            try {
+                return $this->attempt($method, $path, $body, $authorization, $cookie, $this->clearance);
+            } catch (Failure $retry) {
+                $this->clearance = null;
+                if (in_array($retry->reason, ['UPSTREAM_SECURITY_CHALLENGE', 'UPSTREAM_SECURITY_BLOCKED'], true)) {
+                    if ($authorization === '' && $cookie === '') {
+                        return $this->decode($this->throughHelper($config, $method, $path, $body, $error), $path);
+                    }
+                    throw new Failure('CF_HELPER_STILL_BLOCKED', $retry->httpStatus ?: $error->httpStatus, true);
                 }
-                if (preg_match('/未登录|登录.*失效|token.*(?:invalid|expired)|unauthenticated|登录已过期/i', $message)) {
-                    throw new Failure('UPSTREAM_AUTH_EXPIRED', $response->status());
+                if ($retry->reason === 'UPSTREAM_NETWORK_ERROR') {
+                    throw new Failure('CF_HELPER_RETRY_FAILED');
                 }
-                throw new Failure($path === '/passport/auth/login' ? 'UPSTREAM_LOGIN_FAILED' : 'UPSTREAM_API_REJECTED', $response->status(), true);
+                throw $retry;
             }
-            return $data;
+        }
+    }
+
+    /** The helper performs the request itself and returns the panel's response. */
+    private function throughHelper(array $config, string $method, string $path, array $body, Failure $original): array
+    {
+        try {
+            $result = CloudflareHelper::request($config, $method, $this->baseUrl.$path, $method === 'POST' ? $body : null);
+        } catch (BridgeException $helper) {
+            throw new Failure($helper->reason, $original->httpStatus, true);
+        }
+        if (ResponseGuard::cloudflareEdge($result['status'], $result['headers'], $result['body'])) {
+            throw new Failure('CF_HELPER_STILL_BLOCKED', $result['status'] ?: $original->httpStatus, true);
+        }
+        $this->helperUsed = true;
+        return $result;
+    }
+
+    private function decode(array $result, string $path): array
+    {
+        $status = (int) $result['status'];
+        if ($status < 200 || $status >= 300) {
+            throw new Failure($path === '/passport/auth/login' ? 'UPSTREAM_LOGIN_INVALID' : 'UPSTREAM_UNRECOGNIZED', $status);
+        }
+        $data = json_decode($result['body'], true);
+        if (!is_array($data)) {
+            throw new Failure('UPSTREAM_UNRECOGNIZED', $status);
+        }
+        return $data;
+    }
+
+    private function attempt(string $method, string $path, array $body, string $authorization, string $cookie, ?array $clearance): array
+    {
+        $deadline = microtime(true) + $this->timeout;
+        $headers = [];
+        if ($clearance !== null && $clearance['cookie'] !== '') {
+            $headers['Cookie'] = $cookie !== '' ? $cookie.'; '.$clearance['cookie'] : $clearance['cookie'];
+        } elseif ($cookie !== '') {
+            $headers['Cookie'] = $cookie;
+        }
+        if ($clearance !== null && $clearance['user_agent'] !== null) {
+            $headers['User-Agent'] = $clearance['user_agent'];
+        }
+        if ($authorization !== '') {
+            $headers['Authorization'] = $authorization;
+        }
+        try {
+            $client = Http::acceptJson()->connectTimeout(3)->timeout($this->timeout)
+                ->withOptions(['allow_redirects' => false, 'stream' => true, 'read_timeout' => $this->timeout]);
+            if ($headers) {
+                $client = $client->withHeaders($headers);
+            }
+            $url = $this->baseUrl.$path;
+            $response = $method === 'POST' ? $client->post($url, $body) : $client->get($url);
+            $content = ResponseBody::read($response, $deadline);
         } catch (Failure $e) {
-            if ($path === '/passport/auth/login' && $e->reason === 'UPSTREAM_AUTH_EXPIRED') {
-                throw new Failure('UPSTREAM_LOGIN_FAILED', $e->httpStatus, true);
-            }
             throw $e;
         } catch (\Throwable) {
-            // Transport exceptions may contain email, form data or the full URL.
             throw new Failure('UPSTREAM_NETWORK_ERROR');
         }
+        ResponseGuard::check($response->status(), ['Content-Type' => $response->header('Content-Type'), 'cf-mitigated' => $response->header('cf-mitigated')], $content);
+        if (!$response->successful()) {
+            throw new Failure($path === '/passport/auth/login' ? 'UPSTREAM_LOGIN_INVALID' : 'UPSTREAM_UNRECOGNIZED', $response->status());
+        }
+        $data = json_decode($content, true);
+        if (!is_array($data)) {
+            throw new Failure('UPSTREAM_UNRECOGNIZED');
+        }
+        return $data;
     }
 }

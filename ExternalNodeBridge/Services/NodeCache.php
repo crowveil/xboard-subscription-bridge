@@ -2,73 +2,46 @@
 
 namespace Plugin\ExternalNodeBridge\Services;
 
-use Illuminate\Support\Facades\Crypt;
-
+/** Parsed nodes per source, encrypted in the plugin store; subscriptions only read this. */
 final class NodeCache
 {
     public function __construct(private array $config, private Diagnostics $diagnostics)
     {
     }
 
-    public function key(array $source, string $target): string
+    public function key(array $source, string $target = 'mihomo'): string
     {
-        return hash('sha256', json_encode(['schema' => 2, 'id' => $source['id'], 'url' => $source['url'], 'target' => $target, 'converter' => $this->config['converter_url'], 'revision' => $this->config['cache_revision'], 'upstream_ua' => $this->config['upstream_user_agent']]));
+        return hash('sha256', json_encode(['schema' => 4, 'id' => $source['id'], 'url' => $source['url'],
+            'target' => $target, 'revision' => $this->config['cache_revision']]));
     }
 
-    private function path(array $source, string $target): string
+    private function name(array $source, string $target): string
     {
-        return $this->diagnostics->dir().'/'.$this->key($source, $target).'.cache';
+        return 'cache-'.$this->key($source, $target);
     }
 
-    public function read(array $source, string $target): array
+    public function read(array $source, string $target = 'mihomo'): array
     {
-        $path = $this->path($source, $target);
-        if (!is_file($path)) {
-            return [];
-        }
         try {
-            return json_decode(Crypt::decryptString(file_get_contents($path)), true, 64, JSON_THROW_ON_ERROR);
-        } catch (\Throwable) {
-            $this->diagnostics->record('CACHE_UNREADABLE', ['source_id' => $source['id'], 'target' => $target], true);
-            return [];
+            return PrivateStore::read($this->name($source, $target));
+        } catch (BridgeException $e) {
+            if ($e->reason === 'PRIVATE_STATE_UNREADABLE') {
+                $this->diagnostics->record('CACHE_UNREADABLE', ['source_id' => $source['id'], 'target' => $target], true);
+                return [];
+            }
+            throw $e;
         }
     }
 
     public function write(array $source, string $target, array $entry): void
     {
-        $path = $this->path($source, $target);
-        $temp = $path.'.'.bin2hex(random_bytes(6)).'.tmp';
-        try {
-            $body = Crypt::encryptString(json_encode($entry, JSON_THROW_ON_ERROR));
-            if (file_put_contents($temp, $body) === false) {
-                throw new BridgeException('CACHE_WRITE_FAILED');
-            }
-            chmod($temp, 0600);
-            if (!rename($temp, $path)) {
-                throw new BridgeException('CACHE_WRITE_FAILED');
-            }
-        } finally {
-            if (is_file($temp)) {
-                unlink($temp);
-            }
-        }
+        PrivateStore::write($this->name($source, $target), $entry);
     }
 
+    /** Non-blocking: a refresh already running for this source is not duplicated. */
     public function locked(array $source, string $target, callable $callback): mixed
     {
-        $lock = fopen($this->path($source, $target).'.lock', 'c');
-        if (!$lock) {
-            throw new BridgeException('STORAGE_UNAVAILABLE');
-        }
-        try {
-            if (!flock($lock, LOCK_EX | LOCK_NB)) {
-                return null;
-            }
-            return $callback();
-        } finally {
-            flock($lock, LOCK_UN);
-            fclose($lock);
-        }
+        return PrivateStore::tryLocked($this->name($source, $target), $callback);
     }
 
     public function usable(array $entry): bool
@@ -77,14 +50,33 @@ final class NodeCache
         return !empty($entry['nodes']) && $age >= 0 && $age <= $this->config['max_stale'];
     }
 
-    public function summary(array $source, string $target): array
+    public function summary(array $source, string $target = 'mihomo'): array
     {
         $e = $this->read($source, $target);
         return [
             'source_id' => $source['id'], 'target' => $target,
             'updated_at' => $e['updated_at'] ?? null, 'attempted_at' => $e['attempted_at'] ?? null,
             'count' => count($e['nodes'] ?? []), 'usable' => $this->usable($e),
-            'error' => $e['error'] ?? null,
+            'error' => $e['error'] ?? null, 'http_status' => $e['http_status'] ?? null,
+            'skipped' => (int) ($e['skipped'] ?? 0), 'userinfo' => $e['userinfo'] ?? null,
+            'via_helper' => isset($e['via_helper']) ? (bool) $e['via_helper'] : null,
         ];
+    }
+
+    /** Removes cache rows no current source can reach (old URLs, deleted sources). */
+    public function prune(): int
+    {
+        $live = [];
+        foreach ($this->config['sources'] as $source) {
+            $live[$this->name($source, 'mihomo')] = true;
+        }
+        $removed = 0;
+        foreach (PrivateStore::names('cache-') as $name) {
+            if (!isset($live[$name])) {
+                PrivateStore::delete($name);
+                $removed++;
+            }
+        }
+        return $removed;
     }
 }

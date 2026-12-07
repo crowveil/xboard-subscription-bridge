@@ -1,59 +1,35 @@
-# 开发与发布
+# 开发与测试
 
-## 环境
+当前维护范围为 0.3.0 的安装与运行，旧版升级及数据迁移由站点管理员自行处理。
 
-PHP 8.2+、Composer 2、Node.js 20+、Python 3。集成测试需要 PDO SQLite、mbstring、XML 等 Laravel / PHPUnit 扩展。生产插件包不包含开发依赖。
+## 订阅生成
+
+`ExternalNodeBridge/Plugin.php` 通过 XBoard 的 `client.subscribe.servers` 钩子接收原生节点列表。可用节点和权限组来自 XBoard；桥接插件按用户组读取有权访问的来源缓存，通过 `Services/ExternalNodeMapper.php` 将可表示的节点追加到本次请求的原生数组。插件从上游读取内联 mihomo 节点，保留能用 XBoard 内部字段表达的连接参数。各客户端请求使用同一套转换规则。XBoard 使用原始请求选择生成器，执行版本过滤并填充模板。sing-box 的凭据兼容补丁与停用验证命令见[本版说明](releases/v0.3.0.md#xboard-上游兼容补丁)。
+
+XBoard 每分钟调用插件登记的两个调度任务。`Services/Refresher.php` 刷新到期来源，`Services/SourceFetcher.php` 获取并解析上游返回的 YAML。`Services/Upstream/` 处理账户检查、订阅轮换和通知。订阅下载使用已生成的缓存。
+
+## 本地验证
+
+在仓库根目录使用 PHP 8.3、Composer、Node.js 22 和 Python 3。PHP 测试需要 mbstring 和 PDO SQLite。
 
 ```bash
 composer install
 npm ci
+composer format:check
+npm run format:check
+python3 tools/build.py --check
 composer test
 npm test
 python3 -m unittest discover -s tests -p 'test_publish.py' -v
-```
-
-PHP 测试使用固定 XBoard 源码和合成凭据，覆盖原生鉴权、权限隔离、11 个生成器、缓存失败回退、协议字段、控制台开关、安装升级、临时节点完整性和失败回退。没有本地转换器时，3 个转换器用例会跳过。
-
-`npm test` 用 jsdom 执行真实控制台 HTML / JS，覆盖来源编辑、复选框集合、版本显示、保存、调试、三种关闭操作、跨标签页撤销和过期。此测试不验证 CSS 排版和真实服务器登录。
-
-## 真实转换器与浏览器
-
-使用官方 SCE Linux amd64 portable 包进行本地合成订阅验证：
-
-```bash
-python3 tests/live_converter.py /path/to/SubConverter-Extended /path/to/php
 npx playwright install chromium
 npm run test:browser
+python3 tools/build.py --package
 ```
 
-转换器测试会启动本地合成订阅服务和转换器，不请求真实机场，也不连接代理节点。浏览器测试使用模拟管理员 API，检查桌面和移动布局；它不是生产登录端到端测试。
+本版构建目标是 XBoard `cedar2025/Xboard@d826a3b`，客户端分发路径已在该基线的隔离测试站验收。`tests/upstream/` 中的自动化测试样本取自 `4f48e61`，仅覆盖套件引用的代码路径。[测试样本来源与版权](../tests/upstream/README.md)
 
-## 格式与目录
+PHPUnit 从空 SQLite 库验证安装、权限组授权、来源刷新、缓存持久化和混合订阅。测试分别核对两个本站用户和多个机场在 sing-box、Hiddify 与 SFM 下的节点凭据。DOM 和浏览器测试使用模拟管理员接口。Python 发布测试在临时 Git 仓库中验证测试门槛、标签、安装包和附件校验。
 
-```bash
-composer format
-npm run format
-python3 tools/build.py
-composer format:check
-npm run format:check
-```
+GitHub Actions 先核对控制台资源摘要，再从本次安装 ZIP 解压 `ExternalNodeBridge/` 并运行测试。部分使用原生 ClashMeta 预览的样本会触发基线生成器的 `preg_match` 警告，涉及原生策略组的固定成员。[Tests 工作流](../.github/workflows/test.yml)
 
-- `ExternalNodeBridge/`：可安装插件，内部 ID 与路径是兼容接口。
-- `deploy/`：独立转换器的部署示例。
-- `docs/`：架构、部署、开发和发布文档。
-- `tests/`：回归测试；`tests/upstream/` 为固定上游夹具，不进行格式化。
-- `tools/`：构建、身份检查和发布工具。
-
-运行状态、真实订阅、截图和本机环境不进入版本库。所有测试凭据应为明确的合成数据，第三方版权声明必须保留。
-
-## 发布
-
-1. 在 `ExternalNodeBridge/config.json` 更新版本，在 CHANGELOG 记录变更。开发包保留开发通道和目标版本，验收通过后统一设置正式版本；公开版本的兼容修复递增修订号，新增功能递增次版本号，不覆盖已发布内容。
-2. 执行格式化、`python3 tools/build.py` 和回归测试。构建更新资源内容摘要，运行时从 manifest 读取版本。
-3. 按身份规则检查仓库本地配置和实际作者 / 提交者，检查暂存内容，然后提交。
-4. `python3 tools/build.py --package` 生成 `dist/<版本>/` 下的安装 ZIP、源码 ZIP 和 SHA256SUMS。构建使用明确的目录和文件白名单，排除依赖、测试运行数据和本机配置。
-5. 验证远端账户、仓库及待推送提交；发布 tag 和 Release 前再次检查身份。
-
-下载源码后可按 [Debian 发布流程](publishing.md) 执行 `bash publish.sh --check` 和 `bash publish.sh`。发布端只需要 `git`、`gh` 和 `python3`；PHP、Node、测试、打包、标签与 Release 均由 GitHub Actions 完成。脚本无需本地已有 Git 历史；会克隆现有 main，在其历史上追加提交，且不会直接操作工作目录的 remote。每次准备后续版本时，将根目录 `RELEASE_BASE` 更新为所基于的远端 main 完整提交 SHA。
-
-代表 crowveil 发布时运行 `python3 tools/check_identity.py --history`，使用仓库级身份，不修改全局 Git 设置。该检查不会验证 GitHub 登录账号；推送前仍须单独核对认证账户和 remote。
+更新控制台资源后运行 `python3 tools/build.py` 刷新页面引用的资源摘要。构建结果位于 `dist/<版本>/`。正式发布步骤见[发布流程](publishing.md)。
