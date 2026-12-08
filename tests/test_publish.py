@@ -273,6 +273,35 @@ class PublishTests(unittest.TestCase):
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_tag_visibility_and_draft_creation_retries(self):
+        tag, commit = "v1.2.3", "a" * 40
+        def lookup(sha):
+            ref = {"target": {"__typename": "Commit", "oid": sha}} if sha else None
+            return result(stdout=json.dumps({"data": {"repository": {"ref": ref}}}))
+
+        cli_missing = result(code=1, stderr=f"tag {tag} doesn't exist in the repo {publish.REPO}, aborting due to --verify-tag flag")
+        cases = [
+            ("push not yet visible", [lookup(None), lookup(commit), result()], 1, 1, None),
+            ("CLI reads missing after preflight", [lookup(commit), cli_missing, lookup(commit), result()], 1, 2, None),
+            ("changed before retry", [lookup(commit), cli_missing, lookup("b" * 40)], 1, 1, "resolves to"),
+            ("incorrect target", [lookup("b" * 40)], 0, 0, "resolves to"),
+            ("lookup denied", [publish.PublishError("Forbidden")], 0, 0, "Forbidden"),
+            ("unknown creation outcome", [lookup(commit), result(code=1, stderr="network error")], 0, 1, "network error"),
+            ("lookup never visible", [lookup(None)] * 7, 6, 0, "still missing"),
+            ("CLI never sees tag", [lookup(commit), cli_missing] * 7, 6, 7, "still missing"),
+        ]
+        for name, responses, waits, creates, error in cases:
+            with self.subTest(name=name), patch.object(release, "gh", side_effect=responses) as gh, \
+                    patch.object(release.time, "sleep") as sleep:
+                if error:
+                    with self.assertRaisesRegex(publish.PublishError, error):
+                        release.ensure_release_draft(tag, commit, None, "Fixture", Path("notes"))
+                else:
+                    self.assertEqual(release.ensure_release_draft(tag, commit, None, "Fixture", Path("notes")), {"draft": True})
+                self.assertEqual(gh.call_count, len(responses))
+                self.assertEqual(sum(c.args[:2] == ("release", "create") for c in gh.call_args_list), creates)
+                self.assertEqual(sleep.call_count, waits)
+
     def test_release_with_real_checkout_remote_build_tag_and_upload_resume(self):
         """Use real Git/build, substituting only GitHub API and network transport."""
         original_git = publish.git
@@ -318,6 +347,7 @@ class ReleaseTests(unittest.TestCase):
             release_created = [False]
             writes, pushes, edits = [], [], []
             interrupted = [False]
+            ref_reads = []
 
             def transport_git(cwd, *args, **kwargs):
                 if args[0] == "push":
@@ -329,6 +359,13 @@ class ReleaseTests(unittest.TestCase):
                 return original_git(cwd, *args, **kwargs)
 
             def fake_gh(*args, **kwargs):
+                if args[:2] == ("api", "graphql"):
+                    self.assertTrue(pushes)
+                    self.assertTrue(any(arg.endswith("=refs/tags/v0.1.1") for arg in args))
+                    sha = original_git(bare, "rev-parse", "refs/tags/v0.1.1").stdout.strip()
+                    ref = {"target": {"__typename": "Tag", "oid": sha}} if ref_reads else None
+                    ref_reads.append(ref)
+                    return result(stdout=json.dumps({"data": {"repository": {"ref": ref}}}))
                 if args[0] == "api":
                     endpoint = next(a for a in args if a.startswith("repos/"))
                     if "/actions/workflows/" in endpoint:
@@ -347,6 +384,11 @@ class ReleaseTests(unittest.TestCase):
                             return result(code=1, stderr="HTTP 404")
                         return result(stdout=json.dumps({"draft": True, "immutable": False}))
                 elif args[:2] == ("release", "create"):
+                    self.assertIsNotNone(ref_reads[-1])
+                    self.assertIn("--verify-tag", args)
+                    if len(ref_reads) == 2:
+                        # The CLI's own second lookup still sees no tag.
+                        return result(code=1, stderr=f"tag v0.1.1 doesn't exist in the repo {publish.REPO}, aborting due to --verify-tag flag")
                     release_created[0] = True
                     return result()
                 elif args[:2] == ("release", "view"):
@@ -373,9 +415,10 @@ class ReleaseTests(unittest.TestCase):
                 publish, "ROOT", checkout
             ), patch.object(build, "ROOT", checkout), patch.object(build, "PLUGIN", checkout / "ExternalNodeBridge"), patch.object(release, "git", side_effect=transport_git), patch.object(
                 publish, "gh", side_effect=fake_gh
-            ), patch.object(release, "gh", side_effect=fake_gh), contextlib.redirect_stdout(io.StringIO()):
+            ), patch.object(release, "gh", side_effect=fake_gh), patch.object(release.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(publish.PublishError, "interrupted upload"):
                     release.release()
+                self.assertEqual(sleep.call_args_list, [call(5), call(5)])
                 self.assertEqual(len(pushes), 1)
                 self.assertFalse(edits)
                 first_tag = original_git(bare, "rev-parse", "refs/tags/v0.1.1").stdout.strip()
