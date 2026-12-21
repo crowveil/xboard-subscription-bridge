@@ -2,7 +2,11 @@
 (() => {
   const K = window.Kit;
   const { el, fmt, field, table, status, stat } = K;
-  const { explain } = window.BridgeAccounts;
+  const { explain, pqjcStep, hideSecrets } = window.BridgeAccounts;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) hideSecrets(document);
+  });
+  window.addEventListener('pagehide', () => hideSecrets(document));
   const apiBase = '/api/v1/external-node-bridge/admin/';
   const nav = el('nav', { class: 'kit-nav', 'aria-label': '管理页面', hidden: true });
   const header = K.header({ title: '订阅桥接', version: '…', nav });
@@ -41,6 +45,7 @@
   const scopes = {
     session: '检查管理访问',
     airport: '保存并同步机场',
+    'account-save': '保存账户',
     'airport-sync': '同步机场',
     settings: '读取配置',
     overview: '读取概览',
@@ -62,7 +67,7 @@
   function select(options, value, change) {
     const control = el(
       'select',
-      { onchange: (event) => change(event.target.value) },
+      { onchange: change && ((event) => change(event.target.value)) },
       options.map(([id, text]) => el('option', { value: id }, text)),
     );
     control.value = String(value ?? '');
@@ -142,8 +147,29 @@
       const endpoint = path.split('?')[0];
       const operation =
         endpoint === 'settings' && body !== undefined ? '保存配置' : scopes[endpoint] || '执行操作';
-      const text = reason === 'auth' ? '需要在同一域名重新登录 XBoard 管理后台。' : explain(code);
-      const parts = [`${operation}失败${http ? `（HTTP ${http}）` : ''}：${text}`];
+      const saving = ['airport', 'account-save'].includes(endpoint);
+      const step = saving && pqjcStep(data.upstream_stage);
+      const upstream = data.upstream_status;
+      const statusLabel =
+        Number.isInteger(upstream) && upstream >= 100 && upstream <= 599
+          ? `（上游 HTTP ${upstream}）`
+          : '';
+      const saveErrors = {
+        UPSTREAM_UNAVAILABLE: '上游暂时不可用，请稍后再试。',
+        UPSTREAM_NETWORK_ERROR: '连接上游失败，请检查网络后再试。',
+        UPSTREAM_RATE_LIMITED: '上游限制了请求频率，请稍后再试。',
+      };
+      const text =
+        reason === 'auth'
+          ? '需要在同一域名重新登录 XBoard 管理后台。'
+          : saving && Object.hasOwn(saveErrors, code)
+            ? saveErrors[code]
+            : explain(code);
+      const parts = [
+        step
+          ? `赔钱机场 · ${step}失败${statusLabel}。本次未保存。${text}`
+          : `${operation}失败${http ? `（HTTP ${http}）` : ''}：${text}`,
+      ];
       if (/^[a-f0-9]{16}$/.test(data.trace)) parts.push(`诊断编号：${data.trace}`);
       const site = data.diagnostic;
       if (
@@ -239,10 +265,15 @@
     };
     form.addEventListener('input', onEdit);
     form.addEventListener('change', onEdit);
+    form.addEventListener('invalid', () => hideSecrets(form), true);
     const dialog = K.modal({
       title,
       content: form,
       onClose: () => {
+        hideSecrets(form);
+        form.querySelectorAll('input[type=password], input[type=email]').forEach((control) => {
+          control.value = '';
+        });
         modalDirty = false;
       },
     });
@@ -253,6 +284,7 @@
     const close = dialog.dialog.querySelector('.heading button');
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
+      hideSecrets(form);
       if (busy || !active) return;
       K.clear(errorBox);
       const controls = [...form.elements, close].filter((item) => !item.disabled);
@@ -446,19 +478,7 @@
   function editAirport(source, reload) {
     requireSaved();
     const adding = !source;
-    const interval = adding ? window.BridgeAccounts.rotationInterval() : null;
-    const panel = el('input', {
-      type: 'url',
-      required: true,
-      placeholder: 'https://',
-      autocomplete: 'off',
-    });
-    const email = el('input', { type: 'email', required: true, autocomplete: 'off' });
-    const password = el('input', {
-      type: 'password',
-      required: true,
-      autocomplete: 'new-password',
-    });
+    const connection = adding ? accounts.connectionForm() : null;
     const prefix = el('input', {
       type: 'text',
       maxlength: 80,
@@ -490,34 +510,17 @@
     );
     editModal(
       adding ? '添加机场' : '编辑机场 · ' + source.name,
-      adding
-        ? [
-            field('机场网址', panel),
-            field('登录邮箱', email),
-            field('登录密码', password),
-            field('节点前缀', prefix),
-            prefixHint,
-            interval.field,
-            permissions,
-            el('p', { class: 'subtle full' }, window.BridgeAccounts.rotationPolicy),
-          ]
-        : [field('节点前缀', prefix), prefixHint, permissions],
+      [connection?.fields, field('节点前缀', prefix), prefixHint, permissions],
       async () => {
         const groupIds = checks.filter((check) => check.checked).map((check) => check.value);
         if (adding) {
           if (!groupIds.length) throw new Error('请选择至少一个权限组。');
           const { result } = await api('airport', {
-            config: {
-              panel_url: panel.value.trim(),
-              email: email.value.trim(),
-              password: password.value,
-              rotation_interval_days: interval.control.valueAsNumber,
-            },
+            config: connection.config(),
             prefix: prefix.value.trim(),
             group_ids: groupIds,
             revision,
           });
-          password.value = '';
           notice(
             result.error
               ? '机场已保存，节点同步失败：' + explain(result.error)

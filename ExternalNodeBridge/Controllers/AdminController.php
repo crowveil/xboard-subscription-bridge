@@ -17,6 +17,17 @@ final class AdminController extends Controller
             $response = $fn(Settings::load());
             return $response->header('Cache-Control', 'private, no-store');
         } catch (BridgeException $e) {
+            if (in_array($e->upstreamStage, ['pqjc_page', 'pqjc_login', 'pqjc_info'], true)) {
+                // 新增或修改未通过验证时没有可供查询的新账户状态，只记固定类别和状态码。
+                $trace = bin2hex(random_bytes(8));
+                (new Diagnostics([]))->record('PQJC_AUTH_FAILED', [
+                    'trace' => $trace, 'state' => $e->upstreamStage, 'http_status' => $e->httpStatus, 'error' => $e->reason,
+                ], true);
+                return response()->json([
+                    'error' => $e->reason, 'trace' => $trace, 'upstream_stage' => $e->upstreamStage,
+                    'upstream_status' => $e->httpStatus ?: null,
+                ], 422)->header('Cache-Control', 'no-store');
+            }
             if ($e->reason === 'PLUGIN_RESTART_REQUIRED') {
                 (new Diagnostics(['debug' => false]))->record($e->reason, ['state' => 'runtime_mismatch'], true);
             }
@@ -216,7 +227,8 @@ final class AdminController extends Controller
     {
         return $this->action(function () use ($request) {
             $input = $request->validate([
-                'config.panel_url' => 'required|string|max:4096', 'config.email' => 'required|email|max:254',
+                'config.adapter' => 'sometimes|string|in:airport,auto,v2board,pqjc',
+                'config.panel_url' => 'required_unless:config.adapter,pqjc|nullable|string|max:4096', 'config.email' => 'required|email|max:254',
                 'config.password' => 'required|string|max:16384', 'prefix' => 'nullable|string|max:80',
                 'group_ids' => 'required|array|min:1', 'group_ids.*' => 'required|integer|distinct',
                 'revision' => 'required|string|size:64',

@@ -18,7 +18,7 @@ final class CredentialInput
             throw new BridgeException('UPSTREAM_CONFIG_INVALID');
         }
         // Credentials retain their submitted bytes; authentication and validation remain active.
-        foreach (['password', 'authorization', 'cookie'] as $key) {
+        foreach (['password', 'authorization', 'cookie', 'totp_secret'] as $key) {
             if (array_key_exists($key, $raw['config'] ?? [])) {
                 $config[$key] = $raw['config'][$key];
             }

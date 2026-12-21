@@ -16,6 +16,26 @@
 .bridge-form-actions {
   justify-content: flex-end;
 }
+.bridge-secret {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-content: start;
+  gap: 5px 8px;
+  min-width: 0;
+}
+.bridge-secret > .field {
+  display: contents;
+}
+.bridge-secret > .field > span {
+  grid-column: 1 / -1;
+}
+.bridge-secret input {
+  min-width: 0;
+}
+.bridge-secret > button {
+  grid-area: 2 / 2;
+  white-space: nowrap;
+}
 .bridge-inline-input {
   display: flex;
   align-items: center;

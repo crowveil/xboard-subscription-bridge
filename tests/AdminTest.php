@@ -8,8 +8,90 @@ use Plugin\ExternalNodeBridge\Services\{Diagnostics, PrivateStore, Settings};
 use Plugin\ExternalNodeBridge\Services\Upstream\{AccountManager, AccountStore};
 use Symfony\Component\Yaml\Yaml;
 
+require_once __DIR__.'/PqjcFixture.php';
+
 final class AdminTest extends BridgeTestCase
 {
+    use PqjcFixture;
+
+    public static function pqjcOnboardingFailures(): array
+    {
+        return [
+            'page' => [503, 200, 200, null, 'pqjc_page', 'UPSTREAM_UNAVAILABLE'],
+            'login' => [200, 502, 200, null, 'pqjc_login', 'UPSTREAM_UNAVAILABLE'],
+            'otp' => [200, 500, 200, '两步验证失败', 'pqjc_login', 'UPSTREAM_PQJC_OTP_REJECTED'],
+            'password' => [200, 500, 200, '邮箱或密码错误', 'pqjc_login', 'UPSTREAM_PQJC_CREDENTIALS_REJECTED'],
+            'captcha' => [200, 422, 200, '验证码错误', 'pqjc_login', 'UPSTREAM_PQJC_VERIFICATION_FAILED'],
+            'throttle' => [200, 500, 200, '请求过于频繁', 'pqjc_login', 'UPSTREAM_RATE_LIMITED'],
+            'unclassified' => [200, 500, 200, 'unexpected', 'pqjc_login', 'UPSTREAM_PQJC_LOGIN_ERROR'],
+            'info' => [200, 200, 500, null, 'pqjc_info', 'UPSTREAM_UNAVAILABLE'],
+        ];
+    }
+
+    #[DataProvider('pqjcOnboardingFailures')]
+    public function testPqjcFailureReportsStageWithoutPersistingOrEchoingSecrets(int $page, int $login, int $info, ?string $message, string $stage, string $reason): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        $this->fakePqjc($info, $login);
+        $this->pqjcPageStatus = $page;
+        $this->pqjcLoginError = $message === null ? null : $message.' '.self::TOTP_KEY.' sensitive-fixture';
+        $before = Settings::load();
+        $stores = PrivateStore::names();
+        $response = $this->callAdmin('POST', 'airport', [
+            'config' => ['adapter' => 'pqjc', 'email' => 'sample@example.test', 'password' => 'synthetic-credential', 'totp_secret' => self::TOTP_KEY],
+            'group_ids' => [1], 'revision' => Settings::revision($before),
+        ]);
+        $this->assertSame(422, $response->getStatusCode());
+        $data = $response->getData(true);
+        $this->assertSame($stage, $data['upstream_stage']);
+        $this->assertSame(max($page, $login, $info), $data['upstream_status']);
+        $this->assertSame($reason, $data['error']);
+        $this->assertMatchesRegularExpression('/^[a-f0-9]{16}$/D', $data['trace']);
+        $rows = (new Diagnostics([]))->recent();
+        $event = end($rows);
+        $this->assertSame('PQJC_AUTH_FAILED', $event['event']);
+        $this->assertSame($data['trace'], $event['trace']);
+        $this->assertSame($reason, $event['error']);
+        $this->assertSame($stage, $event['state']);
+        $this->assertSame($data['upstream_status'], $event['http_status']);
+        foreach (['sensitive-fixture', 'sample@', 'synthetic-credential', 'synthetic-session', self::TOTP_KEY] as $secret) {
+            $this->assertStringNotContainsString($secret, json_encode([$data, $rows]));
+        }
+        $this->assertSame($before, Settings::load());
+        $this->assertSame($stores, PrivateStore::names());
+        $this->assertCount($page === 200 ? 1 : 0, $this->pqjcLogins);
+    }
+
+    public function testPqjcEncryptedOnboardingAndDistributionViaAdmin(): void
+    {
+        app('auth')->admin = (object) ['is_admin' => true];
+        $this->fakePqjc();
+        $credentials = ['email' => 'synthetic@example.test', 'password' => ' test 空格 / '];
+        $response = $this->callAdmin('POST', 'airport', [
+            'config' => ['adapter' => 'pqjc', 'totp_secret' => self::TOTP_KEY] + $credentials,
+            'group_ids' => [1], 'revision' => Settings::revision(Settings::load()),
+        ]);
+        $this->assertSame(200, $response->getStatusCode(), $response->getContent());
+        $result = $response->getData(true)['result'];
+        $this->assertSame(1, $result['count']);
+        $this->assertSame([$credentials], $this->pqjcLogins);
+        Http::assertSent(fn ($request) => $request->method() === 'POST' && $request['captcha_type'] === 'otp'
+            && preg_match('/^[0-9]{6}$/D', $request['captcha_token']) && strlen($request['iv']) === 24 && strlen($request['key']) === 64
+            && !str_contains($request->body(), self::TOTP_KEY)
+            && !str_contains($request->body(), 'synthetic@') && !str_contains($request->body(), 'password'));
+        Http::assertSentCount(4);
+        $account = AccountStore::summary($result['source_id']);
+        $this->assertSame('pqjc', $account['config']['adapter']);
+        $this->assertSame(966, $account['info']['remaining_bytes']);
+        $this->assertSame('Synthetic', $account['info']['plan_name']);
+        $this->assertTrue($account['config']['has_totp_secret']);
+        foreach ([self::TOTP_KEY, 'synthetic-session', 'synthetic@', '空格'] as $secret) {
+            $this->assertStringNotContainsString($secret, json_encode($account, JSON_UNESCAPED_UNICODE).$response->getContent());
+        }
+        $this->assertStringContainsString('[赔钱机场] pqjc-node', $this->subscribe('user-a-token', 'meta')->getContent());
+        $this->assertStringNotContainsString('pqjc-node', $this->subscribe('user-b-token', 'meta')->getContent());
+    }
+
     public static function groupExpiryCases(): array
     {
         return [

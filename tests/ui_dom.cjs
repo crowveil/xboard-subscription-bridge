@@ -86,10 +86,11 @@ function mockApi() {
         configured: true,
         config: {
           enabled: true,
-          adapter: 'airport',
+          adapter: body.config.adapter || 'airport',
           panel_url: body.config.panel_url,
           rotation_interval_days: body.config.rotation_interval_days,
           has_password: true,
+          has_totp_secret: !!body.config.totp_secret,
         },
       });
       state.revision += '-next';
@@ -141,13 +142,19 @@ function mockApi() {
     if (action === 'accounts' && method === 'GET')
       return reply({ accounts: state.accounts, notifications: {} });
     if (action === 'account-save' && method === 'POST') {
-      const account = state.accounts.find((a) => a.source_id === body.source_id);
+      let account = state.accounts.find((a) => a.source_id === body.source_id);
+      if (!account) {
+        account = { source_id: body.source_id, revision: null, config: {} };
+        state.accounts.push(account);
+      }
       assert.equal(body.revision, account.revision);
-      const { password, ...updated } = body.config;
+      account.configured = true;
+      const { password, totp_secret, authorization, cookie, ...updated } = body.config;
+      if (updated.adapter === 'pqjc') delete updated.email;
       account.config = {
-        ...account.config,
         ...updated,
         has_password: !!password || account.config.has_password,
+        has_totp_secret: !!totp_secret || account.config.has_totp_secret,
       };
       return reply({ account });
     }

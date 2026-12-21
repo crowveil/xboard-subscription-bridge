@@ -6,11 +6,11 @@ use Plugin\ExternalNodeBridge\Services\{BridgeException, PrivateStore, Settings}
 
 final class AccountStore
 {
-    public static function defaults(): array
+    public static function defaults(bool $pqjc = false): array
     {
         return ['enabled' => false, 'adapter' => 'auto', 'panel_url' => '', 'api_url' => '',
             'auth_mode' => 'password', 'email' => '', 'password' => '', 'authorization' => '', 'cookie' => '',
-            'check_interval' => 21600, 'rotation_interval_days' => 30];
+            'check_interval' => 21600, 'rotation_interval_days' => 30] + ($pqjc ? ['totp_secret' => ''] : []);
     }
 
     public static function name(string $id): string
@@ -25,7 +25,7 @@ final class AccountStore
     {
         $state = PrivateStore::read(self::name($id));
         if (!empty($state['config'])) {
-            $defaults = self::defaults();
+            $defaults = self::defaults(($state['config']['adapter'] ?? '') === 'pqjc');
             $state['config'] = array_replace($defaults, array_intersect_key($state['config'], $defaults));
         }
         return $state;
@@ -64,25 +64,46 @@ final class AccountStore
         return !filter_var($host, FILTER_VALIDATE_IP) || (bool) filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
     }
 
-    public static function normalize(array $input, array $previous = []): array
+    public static function normalize(#[\SensitiveParameter] array $input, #[\SensitiveParameter] array $previous = []): array
     {
+        $wasPqjc = ($previous['adapter'] ?? '') === 'pqjc';
+        $pqjc = ($input['adapter'] ?? $previous['adapter'] ?? '') === 'pqjc';
+        $defaults = self::defaults($pqjc);
         // Nullable form fields follow Laravel conventions; structured values remain invalid.
-        foreach (self::defaults() as $key => $default) {
+        foreach ($defaults as $key => $default) {
             if (is_string($default) && array_key_exists($key, $input) && $input[$key] === null) {
                 $input[$key] = '';
             }
         }
-        $defaults = self::defaults();
+        if ($wasPqjc !== $pqjc) {
+            // 切换登录方式时，仅保留检查计划，不能带出原邮箱、地址或凭据。
+            $previous = array_intersect_key($previous, array_flip(['enabled', 'check_interval']));
+        } elseif ($pqjc && ($input['email'] ?? '') === '') {
+            unset($input['email']);
+        }
         $c = array_replace($defaults, array_intersect_key($previous, $defaults), array_intersect_key($input, $defaults));
+        if ($pqjc) {
+            if ($c['auth_mode'] !== 'password') {
+                throw new BridgeException('UPSTREAM_ADAPTER_UNSUPPORTED');
+            }
+            $c['panel_url'] = PqjcAdapter::SITE;
+            $c['api_url'] = PqjcAdapter::API;
+            $c['rotation_interval_days'] = $defaults['rotation_interval_days'];
+        }
         $days = $c['rotation_interval_days'];
         if ((!is_int($days) && !(is_string($days) && ctype_digit($days))) || (int) $days < 1 || (int) $days > 365) {
             throw new BridgeException('UPSTREAM_ROTATION_INTERVAL_INVALID');
         }
         $c['rotation_interval_days'] = (int) $days;
         // Empty password/header inputs retain the existing value, only within the same endpoint/account.
-        foreach (['password', 'authorization', 'cookie'] as $key) {
+        $credentials = $pqjc ? ['password', 'totp_secret'] : ['password', 'authorization', 'cookie'];
+        foreach ($credentials as $key) {
             if (($input[$key] ?? null) === '' && isset($previous[$key])) {
                 $c[$key] = $previous[$key];
+            }
+            if ($key === 'totp_secret') {
+                // 下方按 Base32 格式单独校验。
+                continue;
             }
             if (!is_string($c[$key]) || strlen($c[$key]) > 16384) {
                 throw new BridgeException('UPSTREAM_CREDENTIAL_INVALID');
@@ -91,23 +112,25 @@ final class AccountStore
                 throw new BridgeException('UPSTREAM_CREDENTIAL_CONTROL_CHARACTERS');
             }
         }
-        if (!in_array($c['adapter'], ['auto', 'v2board', 'airport'], true) || !in_array($c['auth_mode'], ['password', 'token', 'cookie'], true)) {
+        if (!in_array($c['adapter'], ['auto', 'v2board', 'airport', 'pqjc'], true) || !in_array($c['auth_mode'], ['password', 'token', 'cookie'], true)) {
             throw new BridgeException('UPSTREAM_ADAPTER_UNSUPPORTED');
         }
         if (!is_string($c['panel_url']) || !is_string($c['api_url']) || !is_string($c['email'])) {
             throw new BridgeException('UPSTREAM_CONFIG_INVALID');
         }
-        $panel = parse_url(trim($c['panel_url']));
-        $origin = ($panel['scheme'] ?? '').'://'.($panel['host'] ?? '').(isset($panel['port']) ? ':'.$panel['port'] : '');
-        if (!self::publicUrl($origin, true) || isset($panel['user']) || isset($panel['pass'])) {
-            throw new BridgeException('UPSTREAM_URL_INVALID');
+        if (!$pqjc) {
+            $panel = parse_url(trim($c['panel_url']));
+            $origin = ($panel['scheme'] ?? '').'://'.($panel['host'] ?? '').(isset($panel['port']) ? ':'.$panel['port'] : '');
+            if (!self::publicUrl($origin, true) || isset($panel['user']) || isset($panel['pass'])) {
+                throw new BridgeException('UPSTREAM_URL_INVALID');
+            }
+            $c['panel_url'] = $origin;
+            $c['api_url'] = rtrim(trim($c['api_url']) ?: $origin.'/api/v1', '/');
+            if (!self::publicUrl($c['api_url'], true) || parse_url($c['api_url'], PHP_URL_QUERY) || !str_starts_with($c['api_url'], $origin.'/') || !str_ends_with($c['api_url'], '/api/v1')) {
+                throw new BridgeException('UPSTREAM_URL_INVALID');
+            }
         }
-        $c['panel_url'] = $origin;
-        $c['api_url'] = rtrim(trim($c['api_url']) ?: $origin.'/api/v1', '/');
-        if (!self::publicUrl($c['api_url'], true) || parse_url($c['api_url'], PHP_URL_QUERY) || !str_starts_with($c['api_url'], $origin.'/') || !str_ends_with($c['api_url'], '/api/v1')) {
-            throw new BridgeException('UPSTREAM_URL_INVALID');
-        }
-        foreach (['password', 'authorization', 'cookie'] as $key) {
+        foreach ($credentials as $key) {
             if ($previous && (($previous['api_url'] ?? '') !== $c['api_url'] || ($previous['email'] ?? '') !== trim($c['email']) || ($previous['auth_mode'] ?? '') !== $c['auth_mode']) && empty($input[$key])) {
                 $c[$key] = '';
             }
@@ -115,6 +138,13 @@ final class AccountStore
         $c['email'] = trim($c['email']);
         if (($c['auth_mode'] === 'password' && (!filter_var($c['email'], FILTER_VALIDATE_EMAIL) || $c['password'] === '')) || ($c['auth_mode'] === 'token' && $c['authorization'] === '') || ($c['auth_mode'] === 'cookie' && $c['cookie'] === '')) {
             throw new BridgeException('UPSTREAM_CREDENTIAL_REQUIRED');
+        }
+        if ($pqjc) {
+            $totp = PqjcTotp::parse($c['totp_secret']);
+            if ($totp === null) {
+                throw new BridgeException('UPSTREAM_PQJC_TOTP_REQUIRED');
+            }
+            $c['totp_secret'] = $totp->secret();
         }
         foreach (['password' => 'password', 'authorization' => 'token', 'cookie' => 'cookie'] as $key => $mode) {
             if ($c['auth_mode'] !== $mode) {
@@ -129,6 +159,9 @@ final class AccountStore
     /** Begin observing new expirations and a fresh rotation interval. Caller persists under the source lock. */
     public static function startRotationPolicy(array &$state): void
     {
+        if (($state['config']['adapter'] ?? '') === 'pqjc') {
+            return;
+        }
         $state['rotation_policy_started_at'] = time();
         $state['expiry_cursor'] = $state['rotation_policy_started_at'];
         unset($state['rotation_anchor'], $state['group_granted_at']);
@@ -150,17 +183,20 @@ final class AccountStore
         self::write($id, $state);
     }
 
-    public static function save(string $id, array $input, ?string $revision): array
+    public static function save(string $id, #[\SensitiveParameter] array $input, ?string $revision): array
     {
         return self::locked($id, function () use ($id, $input, $revision) {
-            AccountManager::source($id);
+            $source = AccountManager::source($id);
             $old = self::read($id);
             if (($old['revision'] ?? null) !== $revision) {
                 throw new BridgeException('UPSTREAM_CONFIG_CHANGED');
             }
             $config = self::normalize($input, $old['config'] ?? []);
             $oldConfig = $old['config'] ?? [];
-            $credentialsChanged = array_intersect_key($oldConfig, array_flip(['api_url', 'auth_mode', 'email', 'password', 'authorization', 'cookie'])) !== array_intersect_key($config, array_flip(['api_url', 'auth_mode', 'email', 'password', 'authorization', 'cookie']));
+            $pqjc = $config['adapter'] === 'pqjc';
+            $credentials = array_flip(['api_url', 'auth_mode', 'email', 'password', 'authorization', 'cookie', 'totp_secret']);
+            $credentialsChanged = $pqjc !== (($oldConfig['adapter'] ?? '') === 'pqjc')
+                || array_intersect_key($oldConfig, $credentials) !== array_intersect_key($config, $credentials);
             if ($credentialsChanged && self::suspended($old)) {
                 throw new BridgeException('UPSTREAM_ROTATION_PENDING');
             }
@@ -171,6 +207,11 @@ final class AccountStore
                 self::startRotationPolicy($state);
             }
             $state['next_check_at'] = 0;
+            if ($pqjc && ($credentialsChanged || !empty($input['totp_secret']) || empty($state['session']))) {
+                [$state['session'], $state['info']] = Adapters::authenticate($config);
+                AccountManager::saveVerifiedPqjc($id, $source, $state);
+                return self::summary($id, $state);
+            }
             // Saving alone never resumes an edge block or repeats an uncertain reset.
             self::write($id, $state);
             return self::summary($id, $state);
@@ -182,6 +223,11 @@ final class AccountStore
         $s = $state ?? self::read($id);
         $config = $s['config'] ?? null;
         if ($config) {
+            if ($config['adapter'] === 'pqjc') {
+                $config['has_totp_secret'] = !empty($config['totp_secret']);
+                unset($config['email']);
+            }
+            unset($config['totp_secret']);
             foreach (['password', 'authorization', 'cookie'] as $key) {
                 $config['has_'.$key] = $config[$key] !== '';
                 unset($config[$key]);

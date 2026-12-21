@@ -49,6 +49,9 @@ final class AccountManager
             if (empty($s['config'])) {
                 throw new BridgeException('UPSTREAM_NOT_CONFIGURED');
             }
+            if (!$scheduled && $action === 'rotate' && $s['config']['adapter'] === 'pqjc') {
+                throw new BridgeException('UPSTREAM_PQJC_RESET_UNSUPPORTED');
+            }
             if ($scheduled && !empty($s['error']) && ($s['next_check_at'] ?? 0) > time()) {
                 return AccountStore::summary($id, $s);
             }
@@ -84,22 +87,23 @@ final class AccountManager
                         $s['info'] = $info;
                         self::adopt($id, $source, $s, $info['subscribe_url']);
                     }
-                    $s['checked_at'] = time();
-                    $s['paused'] = false;
-                    $s['failures'] = 0;
-                    $s['next_check_at'] = time() + $s['config']['check_interval'];
-                    $s['error'] = null;
-                    $s['http_status'] = null;
+                    self::checked($s);
                 }
                 $log->record('UPSTREAM_OK', ['source_id' => $id, 'state' => $action]);
             } catch (Failure $e) {
+                if ($e->reason === 'UPSTREAM_PQJC_SESSION_EXPIRED') {
+                    unset($s['session']);
+                }
                 $s['error'] = $e->reason;
                 $s['http_status'] = $e->httpStatus;
                 $s['failures'] = min(8, ($s['failures'] ?? 0) + 1);
                 $s['paused'] = $e->pause || AccountStore::suspended($s);
                 $s['next_check_at'] = time() + min(86400, max(900, 300 * (2 ** $s['failures'])));
                 $log->record('UPSTREAM_FAILED', ['source_id' => $id, 'error' => $e->reason, 'http_status' => $e->httpStatus, 'state' => $s['paused'] ? 'paused' : 'backoff'], true);
-                Notifier::enqueue($id, 'failure:'.$e->reason.':'.gmdate('Y-m-d'), '订阅桥接：'.$source['name'].'\n上游检查失败：'.$e->reason.($s['paused'] ? '\n自动账户操作已暂停，请到控制台处理后点击重新检测。' : '\n稍后会按退避间隔重试。'));
+                $hint = $e->reason === 'UPSTREAM_PQJC_TOTP_REQUIRED'
+                    ? '请在控制台编辑赔钱机场账户，填写 2FA 密钥并保存。'
+                    : ($s['paused'] ? '自动账户操作已暂停，请到控制台处理后点击重新检测。' : '稍后会按退避间隔重试。');
+                Notifier::enqueue($id, 'failure:'.$e->reason.':'.gmdate('Y-m-d'), '订阅桥接：'.$source['name'].'\n上游检查失败：'.$e->reason.'\n'.$hint);
             } catch (BridgeException $e) {
                 $s['error'] = $e->reason;
                 $s['paused'] = true;
@@ -118,6 +122,41 @@ final class AccountManager
         });
     }
 
+    private static function checked(array &$s): void
+    {
+        $s['checked_at'] = time();
+        $s['paused'] = false;
+        $s['failures'] = 0;
+        $s['next_check_at'] = $s['checked_at'] + $s['config']['check_interval'];
+        $s['error'] = null;
+        $s['http_status'] = null;
+    }
+
+    /** 调用方已持有来源锁。新会话、订阅地址和旧缓存的失效必须一起提交。 */
+    public static function saveVerifiedPqjc(string $id, array $source, array &$state): void
+    {
+        self::checked($state);
+        $state['access_via'] = 'direct';
+        $state['access_at'] = $state['checked_at'];
+        $url = $state['info']['subscribe_url'];
+        if ($source['url'] === $url) {
+            AccountStore::write($id, $state);
+            return;
+        }
+        $config = Settings::load();
+        $revision = Settings::revision($config);
+        $index = array_search($id, array_column($config['sources'], 'id'), true);
+        if ($index === false || $config['sources'][$index]['url'] !== $source['url']) {
+            throw new BridgeException('SETTINGS_CHANGED');
+        }
+        $config['sources'][$index]['url'] = $url;
+        $state['refresh_pending'] = $source['targets'];
+        Settings::save($config, $revision, function () use ($id, $source, $url, $state) {
+            AccountStore::write($id, $state);
+            self::invalidateCache($source, $url);
+        });
+    }
+
     private static function subscription(string $id, array &$s, PanelAdapter $adapter): array
     {
         $c = $s['config'];
@@ -132,14 +171,15 @@ final class AccountManager
         try {
             return $adapter->subscription($authorization, $cookie);
         } catch (Failure $e) {
-            if ($e->reason !== 'UPSTREAM_AUTH_EXPIRED' || $c['auth_mode'] !== 'password') {
+            $expired = $c['adapter'] === 'pqjc' ? 'UPSTREAM_PQJC_SESSION_EXPIRED' : 'UPSTREAM_AUTH_EXPIRED';
+            if ($e->reason !== $expired || $c['auth_mode'] !== 'password') {
                 if ($e->reason === 'UPSTREAM_AUTH_EXPIRED') {
                     throw new Failure($e->reason, $e->httpStatus, true);
                 }
                 throw $e;
             }
             // Reauthenticate at most once, and never on edge blocking or reset requests.
-            $s['session'] = '';
+            unset($s['session']);
             AccountStore::write($id, $s);
             $s['session'] = $adapter->login($c['email'], $c['password']);
             AccountStore::write($id, $s);
@@ -210,7 +250,7 @@ final class AccountManager
 
     private static function adopt(string $id, array $source, array &$s, string $url, bool $invalidate = false): void
     {
-        if (!AccountStore::publicUrl($url)) {
+        if (!AccountStore::publicUrl($url, $s['config']['adapter'] === 'pqjc')) {
             throw new Failure('UPSTREAM_SUBSCRIPTION_INVALID', 0, true);
         }
         if ($url === $source['url'] && !$invalidate) {
@@ -219,6 +259,11 @@ final class AccountManager
         $s['refresh_pending'] = $source['targets'];
         AccountStore::write($id, $s);
         Settings::replaceSourceUrl($id, $source['url'], $url);
+        self::invalidateCache($source, $url);
+    }
+
+    private static function invalidateCache(array $source, string $url): void
+    {
         // A same-URL reset also needs fresh cached credentials.
         $config = Settings::load();
         $cache = new NodeCache($config, new Diagnostics($config));
@@ -247,7 +292,7 @@ final class AccountManager
     private static function rotationDue(array $source, array $s): bool
     {
         $now = time();
-        if (AccountStore::suspended($s) || !$source['group_ids'] || !$source['targets'] || $now - ($s['rotation_at'] ?? 0) < 3600) {
+        if ($s['config']['adapter'] === 'pqjc' || AccountStore::suspended($s) || !$source['group_ids'] || !$source['targets'] || $now - ($s['rotation_at'] ?? 0) < 3600) {
             return false;
         }
         $lastRotation = max($s['rotation_policy_started_at'], $s['rotation_at'] ?? 0);

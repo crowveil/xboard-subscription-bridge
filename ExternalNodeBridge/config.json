@@ -1,7 +1,7 @@
 {
   "name": "订阅桥接",
   "code": "external_node_bridge",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "feature",
   "description": "按 XBoard 权限组将第三方机场节点加入订阅。XBoard 原生选择客户端格式、过滤节点并生成配置，sing-box、Hiddify 和 SFM 按节点使用机场凭据。",
   "author": "crowveil",
